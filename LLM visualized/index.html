@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LLM visualized</title>
+<style>
+  :root { --bg:#07080b; --panel:#0e1016; --line:#1b1f29; --text:#d6d9e0; --dim:#7d8597; --accent:#ff5a3c; --accent2:#ffb199;
+          --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI",Roboto,sans-serif; }
+  body { display:grid; grid-template-rows:auto 1fr auto; overflow:hidden; }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0; font-family:var(--mono); letter-spacing:.5px; }
+  header h1 span { color:var(--accent); }
+  #stats { font-family:var(--mono); font-size:11.5px; color:var(--dim); }
+  #promptRow { display:flex; gap:6px; flex:1; min-width:280px; }
+  input[type=text], select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 9px; font-size:13px; font-family:inherit; }
+  #prompt { flex:1; font-family:var(--mono); font-size:12.5px; }
+  button { background:#151924; color:var(--text); border:1px solid #262b38; border-radius:6px; padding:7px 12px; font-size:13px; cursor:pointer; }
+  button:hover { border-color:#3a4152; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.45; cursor:default; }
+  main { display:grid; grid-template-columns: 1fr 340px; min-height:0; }
+  #left { position:relative; overflow:auto; padding:28px 28px 40px 0; border-right:1px solid var(--line); }
+  #wrap { position:relative; display:grid; grid-template-columns:130px 1fr; max-width:900px; margin:0 auto; }
+  #gutter { position:relative; }
+  .gbar { position:absolute; right:14px; height:12px; background:#5b6273; border-radius:1px; transition:width .15s; }
+  .gbar.hot { background:var(--accent); }
+  .glabel { position:absolute; left:6px; font-family:var(--mono); font-size:11px; color:var(--dim); }
+  .glabel b { color:var(--accent2); font-weight:500; }
+  #story { position:relative; font-family:var(--mono); font-size:14.5px; line-height:1.95; white-space:pre-wrap; word-break:break-word; padding-left:14px; border-left:1px solid #2a2f3b; min-height:200px; }
+  .tok { border-radius:3px; cursor:pointer; transition:background-color .15s; }
+  .tok.prompt { color:#9aa3b5; }
+  .tok:hover { outline:1px solid #445; }
+  .tok.locked { text-decoration:underline; text-decoration-color:var(--accent); text-underline-offset:4px; text-decoration-thickness:2px; box-shadow:inset 0 0 0 1px rgba(255,90,60,.6); }
+  .tok.cur { box-shadow:inset 0 -2px 0 #fff; }
+  .tok.future { opacity:.18; text-decoration:line-through; }
+  #crosshair { position:absolute; top:0; bottom:0; width:1px; background:rgba(255,90,60,.12); left:50%; pointer-events:none; }
+  aside { overflow:auto; padding:16px; display:flex; flex-direction:column; gap:18px; background:#090a0e; }
+  .sec h3 { margin:0 0 8px; font-size:11px; letter-spacing:1.2px; text-transform:uppercase; color:var(--dim); font-weight:600; font-family:var(--mono); }
+  .nrow { display:grid; grid-template-columns:96px 1fr 44px; gap:8px; align-items:center; font-family:var(--mono); font-size:12.5px; margin:3px 0; }
+  .nrow .w { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .nrow .track { height:10px; background:#151924; border-radius:2px; overflow:hidden; }
+  .nrow .fill { height:100%; background:#5b6273; transition:width .15s; }
+  .nrow:first-child .fill { background:var(--accent); }
+  .nrow .p { text-align:right; color:var(--dim); font-size:11.5px; }
+  #lastPick { font-family:var(--mono); font-size:11.5px; color:var(--dim); margin-top:6px; }
+  .ctl { display:grid; grid-template-columns:110px 1fr 42px; gap:8px; align-items:center; font-size:12.5px; margin:7px 0; color:#b9bfcc; }
+  .ctl output { font-family:var(--mono); font-size:11.5px; color:var(--dim); text-align:right; }
+  input[type=range] { width:100%; accent-color:var(--accent); }
+  #dial { width:100%; touch-action:none; cursor:grab; user-select:none; }
+  #dialVal { text-align:center; font-family:var(--mono); font-size:12px; color:var(--dim); margin-top:-6px; }
+  #dialVal b { color:var(--accent2); font-weight:500; }
+  .row { display:flex; gap:6px; align-items:center; }
+  .hint { font-size:11.5px; color:var(--dim); line-height:1.5; margin-top:6px; }
+  details { font-size:12.5px; line-height:1.6; color:#b9bfcc; }
+  details summary { cursor:pointer; color:var(--text); font-size:13px; }
+  details p { margin:8px 0; }
+  details b { color:#fff; font-weight:600; }
+  footer { display:flex; gap:10px; align-items:center; padding:10px 16px; border-top:1px solid var(--line); background:#090a0e; flex-wrap:wrap; }
+  #timeline { flex:1; min-width:200px; }
+  #tlLabel { font-family:var(--mono); font-size:11.5px; color:var(--dim); min-width:120px; text-align:right; }
+  #overlay { position:fixed; inset:0; background:rgba(7,8,11,.92); display:flex; align-items:center; justify-content:center; z-index:10; }
+  #overlay .card { width:min(460px,90vw); background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px; text-align:center; }
+  #overlay h2 { margin:0 0 6px; font-family:var(--mono); font-size:18px; }
+  #overlay p { color:var(--dim); font-size:13px; line-height:1.55; margin:6px 0 14px; }
+  #pbar { height:6px; background:#151924; border-radius:3px; overflow:hidden; }
+  #pbar div { height:100%; width:0; background:var(--accent); transition:width .2s; }
+  #ptext { font-family:var(--mono); font-size:12px; color:var(--dim); margin-top:10px; }
+  #toast { position:fixed; bottom:70px; left:50%; transform:translateX(-50%); background:#151924; border:1px solid #2a2f3b; padding:9px 14px; border-radius:8px; font-size:13px; opacity:0; transition:opacity .3s; pointer-events:none; z-index:5; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } aside { border-top:1px solid var(--line); } #wrap { grid-template-columns:70px 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>LLM<span>/</span>visualized</h1>
+  <select id="modelSel" title="Model">
+    <option value="roneneldan/TinyStories-33M">TinyStories-33M · 291 MB · better stories</option>
+    <option value="roneneldan/TinyStories-8M">TinyStories-8M · 112 MB · faster download</option>
+  </select>
+  <div id="promptRow">
+    <input id="prompt" type="text" value="Once upon a time, in a quiet forest, there lived a little girl named Lily. One night, she">
+    <button id="bStart">New story</button>
+  </div>
+  <div id="stats"></div>
+</header>
+
+<main>
+  <section id="left">
+    <div id="wrap">
+      <div id="gutter"></div>
+      <div id="story"></div>
+    </div>
+  </section>
+  <aside>
+    <div class="sec">
+      <h3>Next word · what the model expects</h3>
+      <div id="next"></div>
+      <div id="lastPick"></div>
+    </div>
+
+    <div class="sec">
+      <h3>Vector steering · mood</h3>
+      <svg id="dial" viewBox="0 0 300 165"></svg>
+      <div id="dialVal">mood: <b>neutral</b></div>
+      <div class="hint">Drag the knob. This pushes the model's internal vectors along a "happy ↔ sad" direction it learned, which changes what it writes next.</div>
+    </div>
+
+    <div class="sec">
+      <h3>Vector steering · any concept</h3>
+      <div class="row">
+        <input id="concept" type="text" placeholder="e.g. dragon, ocean, birthday" style="flex:1">
+        <button id="bConcept">Set</button>
+      </div>
+      <div class="ctl"><span>Strength</span><input id="cStrength" type="range" min="0" max="4" step="0.1" value="1.5"><output id="cStrengthV">1.5</output></div>
+    </div>
+
+    <div class="sec">
+      <h3>Focus monitor & attention lock</h3>
+      <div class="ctl"><span>Show layer</span>
+        <select id="layerSel"><option value="all">All layers (average)</option></select><span></span></div>
+      <div class="ctl"><span>Lock strength</span><input id="lockGain" type="range" min="1.5" max="12" step="0.5" value="5"><output id="lockGainV">5×</output></div>
+      <div class="hint">Red highlights show which earlier words the model is paying attention to while it picks the next word. Click any word to <b>lock</b> attention onto it, so the story keeps coming back to it. Click again to unlock.</div>
+    </div>
+
+    <div class="sec">
+      <h3>Sampling</h3>
+      <div class="ctl"><span>Temperature</span><input id="temp" type="range" min="0.1" max="1.5" step="0.05" value="0.8"><output id="tempV">0.80</output></div>
+      <div class="ctl"><span>Steering layer</span>
+        <select id="steerLayer"></select><span></span></div>
+      <div class="ctl"><span>Delay</span><input id="delay" type="range" min="0" max="600" step="20" value="60"><output id="delayV">60ms</output></div>
+    </div>
+
+    <details>
+      <summary>What am I looking at?</summary>
+      <p><b>A real language model, running on your computer.</b> TinyStories is a small GPT-style model trained on simple stories. The page downloads its real weights and runs every calculation in your browser, with no server or API.</p>
+      <p><b>One word at a time.</b> All it ever does is predict the next token (a word or piece of a word). The "Next word" bars are its actual probabilities. It picks one, adds it to the text, and repeats.</p>
+      <p><b>Temperature</b> controls how adventurous the pick is. Low = always the safest word, high = more surprising.</p>
+      <p><b>Attention.</b> Inside each layer, the newest word looks back at every earlier word and decides how much each matters. The red highlights and the bars in the left margin show that, averaged over all heads. The first word often soaks up a lot of attention (an "attention sink"), so it's scaled down in the view.</p>
+      <p><b>Attention lock</b> multiplies the attention paid to the words you click, inside every layer, which biases what comes next.</p>
+      <p><b>Vector steering.</b> Each word becomes a list of hundreds of numbers (a vector). The model compares its internal vectors for "happy" and "sad" sentences, finds the direction between them, and the dial adds that direction to every new word. Steering only changes words written <i>after</i> you move it. Rewind to rewrite with it.</p>
+      <p><b>Rewind.</b> Drag the timeline back and release to cut the story there, then press Write again to explore an alternate future.</p>
+    </details>
+  </aside>
+</main>
+
+<footer>
+  <button id="bPlay" class="primary" disabled>▶ Write</button>
+  <button id="bStep" disabled>Step ›</button>
+  <button id="bRewrite" disabled title="Cut the story at the timeline position and write a new ending">↺ Rewrite from here</button>
+  <input id="timeline" type="range" min="1" max="1" value="1" disabled>
+  <span id="tlLabel">0 tokens</span>
+</footer>
+
+<div id="overlay"><div class="card">
+  <h2>Loading a real LLM</h2>
+  <p>Downloading the model's weights straight from Hugging Face. This happens once; after that it's cached in your browser and starts in seconds.</p>
+  <div id="pbar"><div></div></div>
+  <div id="ptext">Starting…</div>
+</div></div>
+<div id="toast"></div>
+
+<script type="module">
+import { AutoTokenizer, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2';
+env.allowLocalModels = false;
+
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const REPO = params.get('model') || localStorage.getItem('llmviz-model') || 'roneneldan/TinyStories-33M';
+$('modelSel').value = REPO;
+$('modelSel').onchange = e => { localStorage.setItem('llmviz-model', e.target.value); location.search = '?model=' + encodeURIComponent(e.target.value); };
+
+let tok = null, worker = null, info = null;
+let toks = [];             // [{id, text, prompt}]
+let promptLen = 0;
+let lastAttn = null, playing = false, loopPromise = null;
+const locks = new Set();
+let toastT = 0;
+const toast = (m, ms = 3000) => { const t = $('toast'); t.textContent = m; t.style.opacity = 1; clearTimeout(toastT); toastT = setTimeout(() => t.style.opacity = 0, ms); };
+
+// ---------- worker RPC ----------
+const pending = [];
+function call(type, data = {}, expect) {
+  return new Promise((resolve, reject) => { pending.push({ expect, resolve, reject }); worker.postMessage({ type, ...data }); });
+}
+const send = (type, data = {}) => worker.postMessage({ type, ...data });
+function onWorker(e) {
+  const m = e.data;
+  if (m.type === 'progress') return showProgress(m);
+  if (m.type === 'error') {
+    const p = pending.shift(); if (p) p.reject(new Error(m.message));
+    console.error(m); toast('Error: ' + m.message, 6000);
+    $('ptext').textContent = 'Error: ' + m.message;
+    return;
+  }
+  const i = pending.findIndex(p => p.expect.includes(m.type));
+  if (i >= 0) pending.splice(i, 1)[0].resolve(m);
+}
+
+function showProgress(m) {
+  const mb = x => (x / 1048576).toFixed(0);
+  let txt = '', frac = 0;
+  if (m.label === 'weights') {
+    frac = m.total ? m.loaded / m.total : 0;
+    txt = m.cached ? 'Loaded weights from your browser cache' : `Downloading weights · ${mb(m.loaded)} / ${m.total ? mb(m.total) : '?'} MB`;
+  } else if (m.label === 'parsing') { frac = 1; txt = 'Unpacking the network…'; }
+  else { txt = 'Fetching model config…'; }
+  $('pbar').firstElementChild.style.width = (frac * 100).toFixed(1) + '%';
+  $('ptext').textContent = txt;
+}
+
+// ---------- rendering ----------
+const story = $('story');
+function visible(t) { return t; }
+function addSpan(t, i) {
+  const s = document.createElement('span');
+  s.className = 'tok' + (t.prompt ? ' prompt' : '');
+  s.textContent = t.text;
+  s.dataset.i = i;
+  story.appendChild(s);
+}
+function renderAll() {
+  story.textContent = '';
+  toks.forEach(addSpan);
+  applyLocksClasses();
+}
+function applyLocksClasses() {
+  for (const s of story.children) s.classList.toggle('locked', locks.has(+s.dataset.i));
+}
+
+function attnVector() {
+  if (!lastAttn) return null;
+  const sel = $('layerSel').value;
+  const n = lastAttn[0].length;
+  const v = new Float32Array(n);
+  if (sel === 'all') { for (const a of lastAttn) for (let j = 0; j < n; j++) v[j] += a[j] / lastAttn.length; }
+  else v.set(lastAttn[+sel]);
+  return v;
+}
+
+function renderFocus() {
+  const v = attnVector(); if (!v) return;
+  const spans = story.children;
+  let max = 1e-9;
+  for (let j = 1; j < v.length; j++) if (v[j] > max) max = v[j];
+  for (let j = 0; j < spans.length; j++) {
+    const w = j < v.length ? Math.min(1, v[j] / max) : 0;
+    const a = j === 0 ? Math.min(w, 0.35) : w;
+    spans[j].style.backgroundColor = a > 0.04 ? `rgba(255,90,60,${(a * 0.75).toFixed(3)})` : 'transparent';
+    spans[j].classList.toggle('cur', j === spans.length - 1);
+    spans[j].title = `"${toks[j]?.text}" · attention ${(v[j] * 100 || 0).toFixed(1)}%`;
+  }
+  // gutter: attention summed per visual line
+  const g = $('gutter'); g.textContent = '';
+  const lines = new Map();
+  for (let j = 0; j < spans.length && j < v.length; j++) {
+    const top = spans[j].offsetTop;
+    lines.set(top, (lines.get(top) || 0) + (j === 0 ? 0 : v[j]));
+  }
+  const entries = [...lines.entries()];
+  const lmax = Math.max(1e-9, ...entries.map(e => e[1]));
+  const ranked = entries.slice().sort((a, b) => b[1] - a[1]).slice(0, 3).map(e => e[0]);
+  for (const [top, sum] of entries) {
+    const bar = document.createElement('div');
+    bar.className = 'gbar' + (ranked[0] === top ? ' hot' : '');
+    bar.style.top = (top + 9) + 'px';
+    bar.style.width = Math.max(2, (sum / lmax) * 70) + 'px';
+    g.appendChild(bar);
+    const r = ranked.indexOf(top);
+    if (r >= 0) {
+      const lab = document.createElement('div');
+      lab.className = 'glabel'; lab.style.top = (top + 4) + 'px';
+      lab.innerHTML = `${r + 1} <b>.${String(Math.round(sum * 100)).padStart(2, '0')}</b>`;
+      g.appendChild(lab);
+    }
+  }
+}
+
+const show = s => s.replace(/\n/g, '⏎').replace(/^ /, '·');
+function renderNext(top, pick) {
+  $('next').innerHTML = top.slice(0, 8).map(([id, p]) => {
+    const w = show(dec(id));
+    return `<div class="nrow"><span class="w">${escapeHtml(w)}</span><span class="track"><span class="fill" style="display:block;width:${(p * 100).toFixed(1)}%"></span></span><span class="p">${(p * 100).toFixed(1)}%</span></div>`;
+  }).join('');
+  if (pick) $('lastPick').textContent = `last pick: "${show(pick.text)}" (${(pick.p * 100).toFixed(1)}% likely)`;
+}
+const dec = id => tok.decode([id], { skip_special_tokens: false, clean_up_tokenization_spaces: false });
+const escapeHtml = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function updateTimeline() {
+  const tl = $('timeline');
+  tl.max = Math.max(1, toks.length); tl.min = Math.min(promptLen || 1, toks.length) || 1; tl.value = toks.length;
+  $('tlLabel').textContent = `${toks.length} tokens`;
+  for (const s of story.children) s.classList.remove('future');
+}
+
+function applyState(m, pick) {
+  lastAttn = m.attn;
+  renderFocus();
+  renderNext(m.top, pick);
+  updateTimeline();
+}
+
+// ---------- generation ----------
+const temp = () => +$('temp').value;
+async function playLoop() {
+  while (playing) {
+    const m = await call('step', { temperature: temp(), topk: 40 }, ['token', 'eos', 'full']);
+    if (m.type === 'eos') { playing = false; toast('The model chose to end the story (end-of-text token).'); break; }
+    if (m.type === 'full') { playing = false; toast('Context is full. Rewind or start a new story.'); break; }
+    const t = { id: m.id, text: dec(m.id), prompt: false };
+    toks.push(t); addSpan(t, toks.length - 1);
+    applyState(m, { text: t.text, p: m.p });
+    tps.push(performance.now()); if (tps.length > 20) tps.shift();
+    updateStats();
+    $('left').scrollTop = $('left').scrollHeight;
+    const d = +$('delay').value; if (d) await new Promise(r => setTimeout(r, d));
+  }
+  setButtons();
+}
+const tps = [];
+function startPlay() { if (playing) return; playing = true; setButtons(); loopPromise = playLoop(); }
+async function pause() { playing = false; if (loopPromise) await loopPromise; setButtons(); }
+async function withPause(fn, resume = true) {
+  const was = playing; await pause(); await fn(); if (was && resume) startPlay();
+}
+function setButtons() {
+  const ready = !!info;
+  $('bPlay').disabled = !ready; $('bStep').disabled = !ready || playing; $('bRewrite').disabled = !ready;
+  $('timeline').disabled = !ready;
+  $('bPlay').textContent = playing ? '❚❚ Pause' : '▶ Write';
+}
+function updateStats() {
+  let rate = '';
+  if (tps.length > 3) rate = ` · ${((tps.length - 1) / ((tps[tps.length - 1] - tps[0]) / 1000)).toFixed(1)} tokens/s`;
+  $('stats').textContent = info ? `${(info.params / 1e6).toFixed(0)}M params · ${info.layers} layers · ${info.heads} heads · ${info.dim}-dim vectors${rate} · running locally` : '';
+}
+
+async function newStory() {
+  await withPause(async () => {
+    const ids = tok.encode($('prompt').value.trim() || 'Once upon a time');
+    locks.clear(); send('setLocks', { positions: [], gain: +$('lockGain').value });
+    toks = ids.map(id => ({ id, text: dec(id), prompt: true }));
+    promptLen = toks.length;
+    renderAll();
+    const m = await call('reset', { ids, temperature: temp() }, ['state']);
+    applyState(m);
+  }, false);
+}
+
+async function rewindTo(len) {
+  len = Math.max(1, Math.min(len, toks.length));
+  if (len === toks.length) return;
+  toks.length = len;
+  for (const p of [...locks]) if (p >= len) locks.delete(p);
+  send('setLocks', { positions: [...locks], gain: +$('lockGain').value });
+  while (story.children.length > len) story.lastChild.remove();
+  const m = await call('rewind', { len, temperature: temp() }, ['state']);
+  applyState(m);
+}
+
+// ---------- steering ----------
+const MOOD_A = 'They were so happy. They laughed and smiled and had so much fun together.';
+const MOOD_B = 'They were so sad. They cried and frowned and felt so bad and lonely together.';
+let mood = 0;
+async function setupSteers() {
+  const layer = +$('steerLayer').value;
+  await call('setSteer', { name: 'mood', a: tok.encode(MOOD_A), b: tok.encode(MOOD_B), layer, strength: mood }, ['steerReady']);
+  const c = $('concept').value.trim();
+  if (c) await applyConcept(false);
+}
+async function applyConcept(announce = true) {
+  const c = $('concept').value.trim();
+  if (!c) { send('clearSteer', { name: 'concept' }); return; }
+  const a = tok.encode(`They talked about ${c}. It was all about ${c}, ${c}, ${c}.`);
+  const b = tok.encode(`They talked about it. It was all about it, it, it.`);
+  await call('setSteer', { name: 'concept', a, b, layer: +$('steerLayer').value, strength: +$('cStrength').value }, ['steerReady']);
+  if (announce) toast(`Steering toward "${c}". New words will drift that way.`);
+}
+
+// mood dial (semicircle, like the reel)
+const dial = $('dial'), CX = 150, CY = 140, R = 112;
+function polar(th, r = R) { return [CX + r * Math.cos(th), CY - r * Math.sin(th)]; }
+function arcPath(t0, t1, r = R) {
+  const [x0, y0] = polar(t0, r), [x1, y1] = polar(t1, r);
+  const large = Math.abs(t1 - t0) > Math.PI ? 1 : 0, sweep = t1 < t0 ? 1 : 0;
+  return `M${x0} ${y0} A${r} ${r} 0 ${large} ${sweep} ${x1} ${y1}`;
+}
+function drawDial() {
+  const th = Math.PI * (1 - (mood + 4) / 8);
+  const [kx, ky] = polar(th);
+  const ticks = [];
+  for (let k = 0; k <= 8; k++) { const t = Math.PI * k / 8; const [a, b] = polar(t, R + 4), [c, d] = polar(t, R + (k % 4 === 0 ? 14 : 9)); ticks.push(`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}" stroke="#3a4152" stroke-width="1"/>`); }
+  dial.innerHTML = `
+    <path d="${arcPath(Math.PI, 0)}" fill="none" stroke="#2a2f3b" stroke-width="2"/>
+    <path d="${arcPath(Math.PI, 0, R - 28)}" fill="none" stroke="#161a23" stroke-width="1"/>
+    <path d="${arcPath(Math.PI, 0, R - 56)}" fill="none" stroke="#161a23" stroke-width="1"/>
+    ${ticks.join('')}
+    ${Math.abs(mood) > 0.01 ? `<path d="${arcPath(Math.PI / 2, th)}" fill="none" stroke="#ff5a3c" stroke-width="3"/>` : ''}
+    <line x1="${CX}" y1="${CY}" x2="${kx}" y2="${ky}" stroke="#ff5a3c" stroke-width="1" stroke-dasharray="3 3" opacity=".6"/>
+    <line x1="0" y1="${CY}" x2="300" y2="${CY}" stroke="rgba(255,90,60,.18)" stroke-width="1"/>
+    <circle cx="${CX}" cy="${CY}" r="4" fill="#ff5a3c"/>
+    <circle cx="${kx}" cy="${ky}" r="9" fill="#ff5a3c" stroke="#07080b" stroke-width="2"/>
+    <text x="16" y="${CY + 18}" fill="#7d8597" font-family="monospace" font-size="12">sad</text>
+    <text x="284" y="${CY + 18}" fill="${mood > 0 ? '#ffb199' : '#7d8597'}" font-family="monospace" font-size="12" text-anchor="end">happy</text>
+    <text x="${CX}" y="${CY - R - 14}" fill="#7d8597" font-family="monospace" font-size="11" text-anchor="middle">neutral</text>`;
+  const word = Math.abs(mood) < 0.05 ? 'neutral' : (mood > 0 ? 'happy' : 'sad');
+  $('dialVal').innerHTML = `mood: <b>${word}</b> ${Math.abs(mood) < 0.05 ? '' : (mood > 0 ? '+' : '') + mood.toFixed(1)}`;
+}
+function dialFromEvent(e) {
+  const r = dial.getBoundingClientRect();
+  const x = (e.clientX - r.left) * 300 / r.width, y = (e.clientY - r.top) * 165 / r.height;
+  let th = Math.atan2(CY - y, x - CX);
+  if (th < 0) th = x < CX ? Math.PI : 0;
+  mood = Math.round(((1 - th / Math.PI) * 8 - 4) * 10) / 10;
+  if (Math.abs(mood) < 0.25) mood = 0;
+  drawDial();
+  if (info) send('setStrength', { name: 'mood', strength: mood });
+}
+let dragging = false;
+dial.addEventListener('pointerdown', e => { dragging = true; dial.setPointerCapture(e.pointerId); dialFromEvent(e); });
+dial.addEventListener('pointermove', e => { if (dragging) dialFromEvent(e); });
+dial.addEventListener('pointerup', () => { dragging = false; });
+dial.addEventListener('dblclick', () => { mood = 0; drawDial(); if (info) send('setStrength', { name: 'mood', strength: 0 }); });
+drawDial();
+
+// ---------- UI wiring ----------
+const bindOut = (id, fmt) => { const el = $(id), out = $(id + 'V'); const f = () => out.textContent = fmt(+el.value); el.addEventListener('input', f); f(); };
+bindOut('temp', v => v.toFixed(2));
+bindOut('delay', v => v + 'ms');
+bindOut('lockGain', v => v + '×');
+bindOut('cStrength', v => v.toFixed(1));
+$('lockGain').addEventListener('change', () => send('setLocks', { positions: [...locks], gain: +$('lockGain').value }));
+$('cStrength').addEventListener('input', () => info && send('setStrength', { name: 'concept', strength: +$('cStrength').value }));
+$('bConcept').onclick = () => withPause(() => applyConcept());
+$('concept').addEventListener('keydown', e => { if (e.key === 'Enter') $('bConcept').click(); });
+$('steerLayer').onchange = () => withPause(setupSteers);
+$('layerSel').onchange = renderFocus;
+$('bPlay').onclick = () => playing ? pause() : startPlay();
+$('bStep').onclick = async () => { if (playing) return; playing = true; loopPromise = playLoop(); playing = false; await loopPromise; };
+$('bStart').onclick = newStory;
+$('prompt').addEventListener('keydown', e => { if (e.key === 'Enter') newStory(); });
+$('timeline').addEventListener('input', e => {
+  const v = +e.target.value;
+  for (const s of story.children) s.classList.toggle('future', +s.dataset.i >= v);
+  $('tlLabel').textContent = `${v} / ${toks.length} tokens`;
+});
+$('timeline').addEventListener('change', e => withPause(() => rewindTo(+e.target.value)));
+$('bRewrite').onclick = () => withPause(() => rewindTo(+$('timeline').value)).then(startPlay);
+story.addEventListener('click', e => {
+  const s = e.target.closest('.tok'); if (!s) return;
+  const i = +s.dataset.i;
+  if (locks.has(i)) locks.delete(i); else locks.add(i);
+  applyLocksClasses();
+  send('setLocks', { positions: [...locks], gain: +$('lockGain').value });
+  toast(locks.has(i) ? `Locked attention on "${toks[i].text.trim()}"` : 'Unlocked');
+});
+window.addEventListener('resize', () => renderFocus());
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type === 'text') return;
+  if (e.code === 'Space') { e.preventDefault(); $('bPlay').click(); }
+});
+
+// ---------- boot ----------
+(async () => {
+  try {
+    $('ptext').textContent = 'Loading tokenizer…';
+    tok = await AutoTokenizer.from_pretrained(REPO);
+    worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = onWorker;
+    worker.onerror = e => { $('ptext').textContent = 'Worker error: ' + (e.message || 'see console'); };
+    info = await call('load', { repo: REPO }, ['ready']);
+    for (let l = 0; l < info.layers; l++) {
+      $('layerSel').insertAdjacentHTML('beforeend', `<option value="${l}">Layer ${l + 1}</option>`);
+      $('steerLayer').insertAdjacentHTML('beforeend', `<option value="${l}">Layer ${l + 1}</option>`);
+    }
+    $('steerLayer').value = String(Math.max(1, Math.floor(info.layers / 4)));
+    updateStats();
+    $('ptext').textContent = 'Finding the happy ↔ sad direction…';
+    await setupSteers();
+    await newStory();
+    $('overlay').style.display = 'none';
+    setButtons();
+    toast('Press ▶ Write (or Space) to start', 4000);
+  } catch (err) {
+    console.error(err);
+    $('ptext').textContent = 'Could not start: ' + err.message;
+  }
+})();
+</script>
+</body>
+</html>
