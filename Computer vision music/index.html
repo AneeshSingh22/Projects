@@ -626,17 +626,22 @@ function loadSong(name, raw) {
     if (last && Math.abs(n.time - last.time) < 0.03) { if (n.midi > last.midi) mono[mono.length - 1] = n; continue; }
     mono.push(n);
   }
-  // Detect key: the major/minor scale that covers the most note-time, weighted toward the tonic
-  let best = { score: -1, r: 0, sc: 'Major' };
+  // Detect key from ALL notes (chords included): first the scale that covers the most
+  // note-time, then (only to break ties, e.g. Ab major vs F minor) how tonic-heavy it is.
+  let best = { cover: -1, tonic: -1, r: 0, sc: 'Major' };
+  const total = raw.reduce((t, n) => t + n.duration + 0.05, 0);
+  const lastPc = mono[mono.length - 1].midi;
   for (let r = 0; r < 12; r++) for (const sc of ['Major', 'Minor']) {
-    let score = 0;
-    for (const n of mono) {
+    let cover = 0, tonic = 0;
+    for (const n of raw) {
       const pc = ((n.midi - r) % 12 + 12) % 12, w = n.duration + 0.05;
-      if (SCALES[sc].includes(pc)) score += w;
-      if (pc === 0) score += 0.3 * w;
+      if (SCALES[sc].includes(pc)) cover += w;
+      if (pc === 0) tonic += w;
+      else if (pc === SCALES[sc][4]) tonic += 0.5 * w;   // the 5th also points to the key
     }
-    if (((mono[mono.length - 1].midi - r) % 12 + 12) % 12 === 0) score += 2;
-    if (score > best.score + 1e-9) best = { score, r, sc };
+    cover = Math.round(1000 * cover / total);
+    if (((lastPc - r) % 12 + 12) % 12 === 0) tonic += 0.15 * total;
+    if (cover > best.cover || (cover === best.cover && tonic > best.tonic)) best = { cover, tonic, r, sc };
   }
   rootPc = best.r; scaleName = best.sc;
   stopListen();
