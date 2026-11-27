@@ -28,6 +28,13 @@
   #start p { margin: 0; color: #9aa3b8; max-width: 440px; line-height: 1.5; }
   #start button { font-size: 17px; padding: 12px 26px; background: #5b8cff; border: none; border-radius: 12px; }
   #err { color: #ff8a8a; max-width: 480px; }
+  #songPanel { position: fixed; left: 14px; right: 14px; bottom: 14px; }
+  #songInfo { font-size: 13px; color: #c8cfe0; margin: 8px 0 6px; }
+  select { background: #1a1e2b; color: #e8ecf5; border: 1px solid rgba(255,255,255,.15); border-radius: 8px; padding: 6px 8px; font-size: 13px; max-width: 220px; }
+  .chip { font-size: 12.5px; padding: 5px 9px; border-radius: 999px; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1); color: #b8c0d4; white-space: nowrap; }
+  .chip b { color: #fff; margin-right: 3px; }
+  .chip.now { background: rgba(255,209,102,.18); border-color: #ffd166; color: #ffe8b4; }
+  #toast { position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%); background: rgba(12,14,22,.9); border: 1px solid rgba(255,255,255,.12); padding: 14px 20px; border-radius: 12px; font-size: 16px; opacity: 0; transition: opacity .3s; pointer-events: none; z-index: 5; text-align: center; }
 </style>
 </head>
 <body>
@@ -39,6 +46,7 @@
     <div class="row">
       <button id="mPinch" class="on">1 · Pinch notes</button>
       <button id="mString">2 · Strings</button>
+      <button id="bSong">3 · Song</button>
     </div>
     <div class="row" style="margin-top:6px">
       <button id="bScale">Scale: Major</button>
@@ -55,6 +63,22 @@
   <div class="panel" id="help"></div>
 </div>
 
+<div id="songPanel" class="panel" style="display:none">
+  <div class="row">
+    <button id="bLoad">Load MIDI…</button>
+    <input id="midiFile" type="file" accept=".mid,.midi" hidden>
+    <button id="bDemo">Demo: Ode to Joy</button>
+    <select id="trackSel" style="display:none"></select>
+    <button id="bListen">▶ Listen</button>
+    <select id="speed"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1" selected>100%</option></select>
+    <button id="bRestart">Restart</button>
+    <button id="bBuild">Build strings for me</button>
+  </div>
+  <div id="songInfo"></div>
+  <div id="upcoming" class="row"></div>
+</div>
+<div id="toast"></div>
+
 <div id="start">
   <h1>Air Instrument</h1>
   <p>Play notes by pinching your fingers, or draw glowing strings in the air and pluck them.
@@ -65,6 +89,7 @@
 
 <script type="module">
 import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import { Midi } from "https://cdn.jsdelivr.net/npm/@tonejs/midi@2.0.28/+esm";
 
 // ---------- setup ----------
 const video = document.getElementById('cam');
@@ -88,6 +113,7 @@ const SCALES = {
 };
 const SCALE_NAMES = Object.keys(SCALES);
 let scaleName = 'Major';
+let rootPc = 0;   // key root: 0 = C, 7 = G, ...
 const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
 const noteName = m => NOTE_NAMES[m % 12] + (Math.floor(m / 12) - 1);
 const midiFreq = m => 440 * Math.pow(2, (m - 69) / 12);
@@ -231,12 +257,22 @@ function spark(x, y, hue, n = 14, power = 4) {
   }
 }
 
+const LEN_MIN = 70;
+const lenMax = () => Math.max(260, Math.min(W, H) * 0.8);
 function stringMidi(len) {
-  const s = SCALES[scaleName];
-  const steps = s.length * 3;
-  const t = Math.min(1, Math.max(0, (len - 80) / (Math.min(W, 1400) * 0.75 - 80)));
+  const steps = SCALES[scaleName].length * 3;
+  const t = Math.min(1, Math.max(0, (len - LEN_MIN) / (lenMax() - LEN_MIN)));
   const deg = Math.round((1 - t) * (steps - 1));  // long string = low note
-  return degreeToMidi(48, deg);
+  return degreeToMidi(48 + rootPc, deg);
+}
+function lenForDeg48(deg) {
+  const steps = SCALES[scaleName].length * 3;
+  return LEN_MIN + (1 - deg / (steps - 1)) * (lenMax() - LEN_MIN);
+}
+function addString(a, b, midi, silent) {
+  strings.push({ a, b, midi, vib: silent ? 0 : 10, hue: (midi * 23) % 360, cool: {} });
+  if (strings.length > 40) strings.shift();
+  if (!silent) { pluck(midi, 0.6); spark((a.x + b.x) / 2, (a.y + b.y) / 2, (midi * 23) % 360, 20, 4); }
 }
 
 function segIntersect(p1, p2, p3, p4) {
@@ -316,8 +352,9 @@ function handlePinch(h) {
   for (let f = 0; f < 4; f++) {
     if (!h.pinch[f] && d[f] < PINCH_ON && f === minIdx) {
       const deg = (leftSide ? 0 : 4) + f;
-      const midi = degreeToMidi(60 + 12 * octave, deg);
+      const midi = degreeToMidi(60 + rootPc + 12 * octave, deg);
       h.pinch[f] = true; h.midi[f] = midi; h.voices[f] = noteOn(midi);
+      songCheck(midi);
       const m = { x: (p[4].x + p[FINGERTIPS[f]].x) / 2, y: (p[4].y + p[FINGERTIPS[f]].y) / 2 };
       spark(m.x, m.y, 200 + f * 35, 18, 5);
     } else if (h.pinch[f] && d[f] > PINCH_OFF) {
@@ -336,11 +373,9 @@ function handleStrings(h, now) {
     h.drawPinch = false;
     const s = h.drawing; h.drawing = null;
     if (s && dist(s.a, s.b) > 60) {
-      const midi = stringMidi(dist(s.a, s.b));
-      strings.push({ a: s.a, b: s.b, midi, vib: 0, hue: (midi * 23) % 360, cool: {} });
-      if (strings.length > 24) strings.shift();
-      pluck(midi, 0.6); strings[strings.length - 1].vib = 10;
-      spark((s.a.x + s.b.x) / 2, (s.a.y + s.b.y) / 2, (midi * 23) % 360, 20, 4);
+      const g = nearestGhost(s.a, s.b);   // in song mode, snap onto the dashed outline you drew over
+      if (g) addString(g.a, g.b, g.midi);
+      else addString(s.a, s.b, stringMidi(dist(s.a, s.b)));
     }
   } else if (h.drawPinch && h.drawing) {
     h.drawing.b = pinchPt;
@@ -360,6 +395,7 @@ function handleStrings(h, now) {
         s.cool[ck] = now;
         const vel = Math.min(1, Math.max(0.3, moved / 35));
         pluck(s.midi, vel);
+        songCheck(s.midi);
         s.vib = 6 + 16 * vel;
         spark(cur.x, cur.y, s.hue, 10, 3 + 3 * vel);
       }
@@ -381,6 +417,7 @@ function draw(now) {
   if (mode === 'pinch') drawPinchGuides();
 
   // strings
+  drawSongGuides(now);
   for (const s of strings) drawString(s, now);
   for (const h of hands.values()) {
     if (h.drawing) {
@@ -453,7 +490,7 @@ function drawHand(h) {
     const octave = octaveOf(p);
     ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center';
     FINGERTIPS.forEach((t, f) => {
-      const midi = h.pinch[f] ? h.midi[f] : degreeToMidi(60 + 12 * octave, (leftSide ? 0 : 4) + f);
+      const midi = h.pinch[f] ? h.midi[f] : degreeToMidi(60 + rootPc + 12 * octave, (leftSide ? 0 : 4) + f);
       const on = h.pinch[f];
       const lx = p[t].x, ly = p[t].y - 18;
       ctx.fillStyle = on ? `hsla(${200 + f * 35},100%,65%,0.95)` : 'rgba(10,12,20,0.7)';
@@ -461,6 +498,12 @@ function drawHand(h) {
       if (on) { ctx.shadowColor = `hsl(${200 + f * 35},100%,65%)`; ctx.shadowBlur = 20; ctx.fill(); ctx.shadowBlur = 0; }
       ctx.fillStyle = '#fff'; ctx.fillText(noteName(midi).replace(/-?\d+$/, ''), lx, ly + 4.5);
     });
+    const tn = curNote();
+    if (tn && (tn.side === 'L') === leftSide) {   // song mode: ring the finger to pinch next
+      const tip = p[FINGERTIPS[tn.finger]], pulse = 0.5 + 0.5 * Math.sin(performance.now() / 150);
+      ctx.strokeStyle = `rgba(255,209,102,${0.6 + 0.4 * pulse})`; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(tip.x, tip.y - 18, 22 + 5 * pulse, 0, Math.PI * 2); ctx.stroke();
+    }
   } else if (h.drawPinch) {
     const m = { x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 };
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
@@ -504,7 +547,7 @@ function drawString(s, now) {
 const HELP = {
   pinch: `<b>Pinch notes</b><br>
     Touch your <b>thumb</b> to a finger to play a note — hold the pinch to hold the note.<br>
-    Hand on the <b>left half</b> of the screen: C D E F · <b>right half</b>: G A B C.<br>
+    Hand on the <b>left half</b> of the screen plays the lower 4 notes, <b>right half</b> the upper 4 (labels show which).<br>
     Raise or lower your hand to change <b>octave</b>.`,
   string: `<b>Strings</b><br>
     <b>Pinch</b> thumb + index, drag, and release to stretch a string of light.<br>
@@ -523,9 +566,11 @@ $('mPinch').onclick = () => setMode('pinch');
 $('mString').onclick = () => setMode('string');
 function cycleScale() {
   scaleName = SCALE_NAMES[(SCALE_NAMES.indexOf(scaleName) + 1) % SCALE_NAMES.length];
-  $('bScale').textContent = 'Scale: ' + scaleName;
+  updateScaleLabel();
   for (const s of strings) s.midi = stringMidi(dist(s.a, s.b));
+  mapSong();
 }
+function updateScaleLabel() { $('bScale').textContent = 'Scale: ' + NOTE_NAMES[rootPc] + ' ' + scaleName; }
 $('bScale').onclick = cycleScale;
 $('bCam').onclick = () => { showCam = !showCam; $('bCam').textContent = 'Camera: ' + (showCam ? 'on' : 'off'); };
 $('zoom').oninput = e => { zoom = parseFloat(e.target.value); $('zoomVal').textContent = Math.round(zoom * 100) + '%'; };
@@ -540,8 +585,289 @@ window.addEventListener('keydown', e => {
   else if (k === 'c') strings.length = 0;
   else if (k === 's') cycleScale();
   else if (k === 'h') $('bCam').click();
+  else if (k === '3') toggleSong();
 });
 setMode('pinch');
+
+// ---------- song mode ----------
+const song = { active: false, raw: [], notes: [], idx: 0, wrong: 0, hits: 0, name: '', fileName: '',
+  exactPct: 100, listening: false, listenIdx: 0, timers: [], ghosts: [], speed: 1, upKey: '', flashWrong: 0 };
+const FINGER_NAMES = ['Index', 'Middle', 'Ring', 'Pinky'];
+const ZONE_NAMES = { '1': 'High', '0': 'Middle', '-1': 'Low' };
+const songOn = () => song.active && song.notes.length > 0;
+const curIdx = () => song.listening ? song.listenIdx : song.idx;
+const curNote = () => songOn() ? (song.notes[curIdx()] || null) : null;
+const hasString = midi => strings.some(s => s.midi === midi);
+const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let toastTimer = 0;
+function toast(msg, ms = 3000) {
+  const el = $('toast'); el.innerHTML = msg; el.style.opacity = 1;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.opacity = 0, ms);
+}
+
+// Nearest scale degree for a MIDI note (relative to base). exact=false means it was snapped.
+function midiToDeg(midi, base) {
+  const s = SCALES[scaleName], L = s.length, rel = midi - base;
+  const oct = Math.floor(rel / 12), pc = ((rel % 12) + 12) % 12;
+  let best = 0, bd = 99;
+  for (let i = 0; i < L; i++) { const d = Math.abs(s[i] - pc); if (d < bd) { bd = d; best = i; } }
+  if (12 - pc < bd) { best = L; bd = 12 - pc; }
+  return { deg: best + L * oct, exact: bd === 0 };
+}
+
+function loadSong(name, raw) {
+  if (!raw.length) { toast('No notes found in that track'); return; }
+  // Melody only: when notes start together keep the highest one ("skyline")
+  raw = raw.slice().sort((a, b) => a.time - b.time || b.midi - a.midi);
+  const mono = [];
+  for (const n of raw) {
+    const last = mono[mono.length - 1];
+    if (last && Math.abs(n.time - last.time) < 0.03) { if (n.midi > last.midi) mono[mono.length - 1] = n; continue; }
+    mono.push(n);
+  }
+  // Detect key: the major/minor scale that covers the most note-time, weighted toward the tonic
+  let best = { score: -1, r: 0, sc: 'Major' };
+  for (let r = 0; r < 12; r++) for (const sc of ['Major', 'Minor']) {
+    let score = 0;
+    for (const n of mono) {
+      const pc = ((n.midi - r) % 12 + 12) % 12, w = n.duration + 0.05;
+      if (SCALES[sc].includes(pc)) score += w;
+      if (pc === 0) score += 0.3 * w;
+    }
+    if (((mono[mono.length - 1].midi - r) % 12 + 12) % 12 === 0) score += 2;
+    if (score > best.score + 1e-9) best = { score, r, sc };
+  }
+  rootPc = best.r; scaleName = best.sc;
+  stopListen();
+  Object.assign(song, { raw: mono, name, idx: 0, wrong: 0, hits: 0, upKey: '' });
+  mapSong(); updateScaleLabel();
+  for (const s of strings) s.midi = stringMidi(dist(s.a, s.b));
+  toast(`Loaded <b>${escapeHtml(name)}</b> · key of ${NOTE_NAMES[rootPc]} ${scaleName} · ${song.notes.length} notes`);
+}
+
+// Turn every song note into: which hand, which finger, which octave zone (pinch mode)
+// and which string (strings mode).
+function mapSong() {
+  if (!song.raw.length) { song.notes = []; song.ghosts = []; return; }
+  const L = SCALES[scaleName].length, base = 60 + rootPc;
+  const lo = -L, hi = 2 * L - 1;               // playable range: 3 octaves
+  const degs = song.raw.map(n => midiToDeg(n.midi, base));
+  let bestK = 0, bestC = -1;                   // shift by whole octaves to fit the range
+  for (let k = -4; k <= 4; k++) {
+    const c = degs.filter(d => d.deg + L * k >= lo && d.deg + L * k <= hi).length;
+    if (c > bestC || (c === bestC && Math.abs(k) < Math.abs(bestK))) { bestC = c; bestK = k; }
+  }
+  let prevZone = 0;
+  song.notes = song.raw.map((n, i) => {
+    let d = degs[i].deg + L * bestK;
+    while (d < lo) d += L; while (d > hi) d -= L;
+    let zone = Math.floor(d / L), slot = d - L * zone;
+    if (slot === 0 && prevZone === zone - 1) { zone -= 1; slot = L; }   // stay in the same zone for the octave note
+    prevZone = zone;
+    return { time: n.time, duration: n.duration, midi: degreeToMidi(base, d), zone, slot,
+             side: slot < 4 ? 'L' : 'R', finger: slot % 4, exact: degs[i].exact };
+  });
+  song.exactPct = Math.round(100 * degs.filter(d => d.exact).length / degs.length);
+  song.ghosts = [...new Set(song.notes.map(n => n.midi))].sort((a, b) => a - b);
+  song.upKey = '';
+}
+
+// Where each needed string should go: a harp layout, low notes on the left
+function ghostGeoms() {
+  const r = coverRect(), n = song.ghosts.length, L = SCALES[scaleName].length;
+  const cy = r.oy + r.dh * 0.52;
+  return song.ghosts.map((midi, i) => {
+    const d = midiToDeg(midi, 60 + rootPc).deg;
+    const len = Math.min(r.dh * 0.8, lenForDeg48(d + L));
+    const x = r.ox + r.dw * (0.1 + 0.8 * (i + 0.5) / n);
+    return { midi, a: { x, y: cy - len / 2 }, b: { x, y: cy + len / 2 } };
+  });
+}
+function nearestGhost(a, b) {
+  if (!songOn()) return null;
+  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  let best = null, bd = 90;
+  for (const g of ghostGeoms()) {
+    if (hasString(g.midi)) continue;
+    const d = dist(mid, { x: g.a.x, y: (g.a.y + g.b.y) / 2 });
+    if (d < bd) { bd = d; best = g; }
+  }
+  return best;
+}
+function buildStringsForMe() {
+  if (!songOn()) return;
+  if (mode !== 'string') setMode('string');
+  for (const g of ghostGeoms()) if (!hasString(g.midi)) addString(g.a, g.b, g.midi, true);
+  toast('Strings built — pluck the glowing one');
+}
+
+function songCheck(midi) {
+  if (!songOn() || song.listening || song.idx >= song.notes.length) return;
+  if (midi === song.notes[song.idx].midi) {
+    song.idx++; song.hits++;
+    if (song.idx >= song.notes.length) {
+      const acc = Math.round(100 * song.hits / (song.hits + song.wrong));
+      toast(`🎉 You played <b>${escapeHtml(song.name)}</b>! Accuracy ${acc}%`, 6000);
+    }
+  } else { song.wrong++; song.flashWrong = performance.now(); }
+}
+
+function listen() {
+  if (!songOn()) return;
+  if (song.listening) { stopListen(); return; }
+  const start = song.idx >= song.notes.length ? 0 : song.idx;
+  const end = Math.min(song.notes.length, start + 400);
+  const t0 = song.notes[start].time, sp = song.speed;
+  song.listening = true; song.listenIdx = start; $('bListen').textContent = '■ Stop';
+  for (let i = start; i < end; i++) {
+    const n = song.notes[i];
+    song.timers.push(setTimeout(() => {
+      song.listenIdx = i;
+      const v = noteOn(n.midi);
+      setTimeout(() => v.stop(), Math.max(120, n.duration * 900 / sp));
+    }, (n.time - t0) * 1000 / sp));
+  }
+  const last = song.notes[end - 1];
+  song.timers.push(setTimeout(stopListen, ((last.time - t0) + last.duration) * 1000 / sp + 300));
+}
+function stopListen() {
+  song.timers.forEach(clearTimeout); song.timers = []; song.listening = false;
+  $('bListen').textContent = '▶ Listen';
+}
+
+let midiObj = null;
+async function loadMidiFile(file) {
+  try {
+    midiObj = new Midi(await file.arrayBuffer());
+    const tracks = midiObj.tracks.map((t, i) => ({ i, t })).filter(x => x.t.notes.length > 0 && x.t.channel !== 9);
+    if (!tracks.length) { toast('No melody tracks found in that file'); return; }
+    const med = t => { const m = t.notes.map(n => n.midi).sort((a, b) => a - b); return m[m.length >> 1]; };
+    const cands = tracks.filter(x => x.t.notes.length >= 16);
+    const pick = (cands.length ? cands : tracks).reduce((a, b) => med(b.t) > med(a.t) ? b : a);
+    const sel = $('trackSel');
+    sel.innerHTML = tracks.map(x => `<option value="${x.i}">${escapeHtml(x.t.name || x.t.instrument?.name || ('Track ' + (x.i + 1)))} (${x.t.notes.length} notes)</option>`).join('');
+    sel.value = pick.i; sel.style.display = '';
+    song.fileName = file.name.replace(/\.midi?$/i, '');
+    loadSong(song.fileName, pick.t.notes.map(n => ({ midi: n.midi, time: n.time, duration: n.duration })));
+  } catch (e) { console.error(e); toast('Could not read that MIDI file'); }
+}
+$('trackSel').onchange = e => {
+  const t = midiObj?.tracks[+e.target.value]; if (!t) return;
+  loadSong(song.fileName, t.notes.map(n => ({ midi: n.midi, time: n.time, duration: n.duration })));
+};
+
+// Public-domain demo: Ode to Joy (Beethoven)
+function loadDemo() {
+  const B = 0.55;
+  const A = [[64,1],[64,1],[65,1],[67,1],[67,1],[65,1],[64,1],[62,1],[60,1],[60,1],[62,1],[64,1]];
+  const l1 = [...A, [64,1.5],[62,.5],[62,2]], l2 = [...A, [62,1.5],[60,.5],[60,2]];
+  const l3 = [[62,1],[62,1],[64,1],[60,1],[62,1],[64,.5],[65,.5],[64,1],[60,1],[62,1],[64,.5],[65,.5],[64,1],[62,1],[60,1],[62,1],[55,2]];
+  let t = 0; const raw = [];
+  for (const [m, d] of [...l1, ...l2, ...l3, ...l2]) { raw.push({ midi: m, time: t, duration: d * B * 0.95 }); t += d * B; }
+  $('trackSel').style.display = 'none';
+  loadSong('Ode to Joy (demo)', raw);
+}
+
+function renderSongPanel() {
+  const key = [song.active, mode, curIdx(), song.notes.length, scaleName, rootPc, strings.length, song.listening].join('|');
+  if (key === song.upKey) return;
+  song.upKey = key;
+  $('songPanel').style.display = song.active ? '' : 'none';
+  if (!song.active) return;
+  const info = $('songInfo'), up = $('upcoming');
+  if (!song.notes.length) {
+    info.innerHTML = 'Load a <b>.mid</b> file (or drag one onto the page), or try the demo.';
+    up.innerHTML = ''; return;
+  }
+  const len = song.notes.length;
+  let txt = `<b>${escapeHtml(song.name)}</b> · key ${NOTE_NAMES[rootPc]} ${scaleName} · note ${Math.min(curIdx() + 1, len)}/${len}`;
+  if (song.exactPct < 100) txt += ` · ${song.exactPct}% exact (others rounded to the nearest note in key)`;
+  if (mode === 'string') {
+    const built = song.ghosts.filter(hasString).length;
+    txt += ` · strings built ${built}/${song.ghosts.length}` + (built < song.ghosts.length ? ' — draw over the dashed outlines' : '');
+  }
+  info.innerHTML = txt;
+  const i0 = curIdx();
+  up.innerHTML = song.notes.slice(i0, i0 + 7).map((n, k) => {
+    const nm = noteName(n.midi);
+    const body = mode === 'pinch'
+      ? `${n.side === 'L' ? 'Left' : 'Right'} · ${FINGER_NAMES[n.finger]} · ${ZONE_NAMES[n.zone]}`
+      : 'string';
+    return `<span class="chip${k === 0 ? ' now' : ''}"><b>${nm}</b> ${body}</span>`;
+  }).join('') || '<span class="chip now">Done! Press Restart to play again</span>';
+}
+
+function drawSongGuides(now) {
+  if (!songOn()) return;
+  const n = curNote(), pulse = 0.5 + 0.5 * Math.sin(now / 170);
+  const r = coverRect();
+  ctx.save();
+  if (mode === 'pinch' && n) {
+    const x0 = Math.max(0, r.ox), x1 = Math.min(W, r.ox + r.dw), y0 = Math.max(0, r.oy), y1 = Math.min(H, r.oy + r.dh);
+    const yHi = r.oy + r.dh * ZONE_HI, yLo = r.oy + r.dh * ZONE_LO;
+    const top = n.zone === 1 ? y0 : n.zone === 0 ? yHi : yLo;
+    const bot = n.zone === 1 ? yHi : n.zone === 0 ? yLo : y1;
+    const left = n.side === 'L' ? x0 : W / 2, right = n.side === 'L' ? W / 2 : x1;
+    ctx.fillStyle = `rgba(255,209,102,${0.05 + 0.07 * pulse})`;
+    ctx.fillRect(left, top, right - left, bot - top);
+    ctx.strokeStyle = `rgba(255,209,102,${0.5 + 0.4 * pulse})`; ctx.lineWidth = 3;
+    ctx.strokeRect(left + 3, top + 3, right - left - 6, bot - top - 6);
+    ctx.fillStyle = 'rgba(255,232,180,0.95)'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(`${n.side === 'L' ? 'LEFT' : 'RIGHT'} hand · ${FINGER_NAMES[n.finger].toUpperCase()} · ${noteName(n.midi)}`,
+      (left + right) / 2, bot - 16);
+  }
+  if (mode === 'string') {
+    for (const g of ghostGeoms()) {
+      if (hasString(g.midi)) continue;
+      const isT = n && g.midi === n.midi;
+      ctx.setLineDash([6, 10]); ctx.lineWidth = 2;
+      ctx.strokeStyle = isT ? `rgba(255,209,102,${0.5 + 0.5 * pulse})` : 'rgba(255,255,255,0.35)';
+      ctx.beginPath(); ctx.moveTo(g.a.x, g.a.y); ctx.lineTo(g.b.x, g.b.y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = isT ? 'rgba(255,220,150,0.95)' : 'rgba(255,255,255,0.6)';
+      ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('draw ' + noteName(g.midi), g.a.x, g.a.y - 10);
+    }
+    if (n) {
+      const s = strings.find(s => s.midi === n.midi);
+      if (s) {
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.strokeStyle = `rgba(255,209,102,${0.25 + 0.4 * pulse})`; ctx.lineWidth = 12; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(s.a.x, s.a.y); ctx.lineTo(s.b.x, s.b.y); ctx.stroke();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = 'rgba(255,232,180,0.95)'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('pluck ' + noteName(n.midi), s.a.x, Math.min(s.a.y, s.b.y) - 14);
+      }
+    }
+  }
+  if (now - song.flashWrong < 220) { ctx.fillStyle = 'rgba(255,60,60,0.10)'; ctx.fillRect(0, 0, W, H); }
+  ctx.restore();
+}
+
+function toggleSong() {
+  song.active = !song.active;
+  if (!song.active) stopListen();
+  $('bSong').classList.toggle('on', song.active);
+  song.upKey = '';
+}
+$('bSong').onclick = toggleSong;
+$('bLoad').onclick = () => $('midiFile').click();
+$('midiFile').onchange = e => { const f = e.target.files[0]; if (f) loadMidiFile(f); e.target.value = ''; };
+$('bDemo').onclick = loadDemo;
+$('bListen').onclick = listen;
+$('bRestart').onclick = () => { stopListen(); song.idx = 0; song.wrong = 0; song.hits = 0; };
+$('bBuild').onclick = buildStringsForMe;
+$('speed').onchange = e => { song.speed = parseFloat(e.target.value); };
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  const f = [...e.dataTransfer.files].find(f => /\.midi?$/i.test(f.name));
+  if (!f) { toast('Drop a .mid or .midi file'); return; }
+  if (!song.active) toggleSong();
+  loadMidiFile(f);
+});
+
+updateScaleLabel();
 
 // ---------- main loop ----------
 let lastVideoTime = -1, frames = 0, fpsT = performance.now(), fps = 0;
@@ -559,6 +885,7 @@ function loop() {
     $('status').textContent = `Tracking ${fps} fps · ${[...hands.values()].filter(h => h.pts).length} hand(s) · ${strings.length} string(s)`;
   }
   draw(now);
+  renderSongPanel();
 }
 
 $('go').onclick = async () => {

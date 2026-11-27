@@ -20,6 +20,14 @@ and the sound is generated live with the Web Audio API.
 - Longer strings play lower notes, shorter ones higher.
 - Swipe a fingertip across a string to pluck it. A faster swipe plucks louder.
 
+**3 · Song (learn a song)**
+- Click **Load MIDI…** (or drag a `.mid` file onto the page). Try **Demo: Ode to Joy** to test.
+- The app detects the key, picks the melody track (change it in the dropdown), and fits the song into three octaves.
+- *Pinch mode:* the zone you need lights up gold with "RIGHT hand · RING · A4", and the finger to pinch gets a gold ring.
+- *Strings mode:* dashed outlines show every string the song needs. Draw over them and they snap into place (or click **Build strings for me**). The string to pluck next glows.
+- It waits for the right note before moving on. The strip at the bottom shows the next notes. **▶ Listen** plays the melody (at 50/75/100% speed) so you know how it goes.
+- Melody only: when notes overlap, the highest one is used. Notes outside the key are rounded to the nearest note in the key.
+
 ## Controls
 
 | Key | Action |
@@ -29,6 +37,7 @@ and the sound is generated live with the Web Audio API.
 | `Z` | Undo last string |
 | `C` | Clear strings |
 | `H` | Hide / show camera feed |
+| `3` | Show / hide song panel |
 
 The **Zoom** slider resizes the camera view; **Pinch sensitivity** sets how close your fingers must be to count as a pinch (raise it if pinches are missed, lower it if notes fire by accident).
 
