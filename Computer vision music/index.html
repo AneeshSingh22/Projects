@@ -46,16 +46,19 @@
     <div class="row">
       <button id="mPinch" class="on">1 · Pinch notes</button>
       <button id="mString">2 · Strings</button>
+      <button id="mScrib">4 · Scribble</button>
       <button id="bSong">3 · Song</button>
     </div>
     <div class="row" style="margin-top:6px">
       <button id="bScale">Scale: Major</button>
       <button id="bCam">Camera: on</button>
-      <button id="bUndo">Undo string</button>
-      <button id="bClear">Clear strings</button>
+      <button id="bUndo">Undo</button>
+      <button id="bClear">Clear</button>
     </div>
     <div class="row" style="margin-top:6px;font-size:12px;color:#b8c0d4">
       Zoom <input id="zoom" type="range" min="0.6" max="1.4" step="0.05" value="1" style="width:110px"> <span id="zoomVal">100%</span>
+      &nbsp; Scribble loop <input id="loopLen" type="range" min="2" max="12" step="0.5" value="4" style="width:90px"> <span id="loopVal">4s</span>
+      <button id="bSnap" class="on" style="padding:4px 8px">Snap to scale</button>
       &nbsp; Pinch sensitivity <input id="sens" type="range" min="0.18" max="0.5" step="0.01" value="0.30" style="width:110px">
     </div>
     <div id="status">Loading…</div>
@@ -248,6 +251,7 @@ function newHandState() {
 function releaseHand(h) {
   h.voices.forEach((v, i) => { if (v) v.stop(); h.voices[i] = null; h.pinch[i] = false; });
   h.drawing = null; h.drawPinch = false;
+  if (h.scrib) { finishScribble(h.scrib); h.scrib = null; }
 }
 
 function spark(x, y, hue, n = 14, power = 4) {
@@ -319,7 +323,9 @@ function processResult(res, now) {
     h.pts = raw.map((p, j) => ({ x: h.filters[j][0].filter(p.x, now), y: h.filters[j][1].filter(p.y, now) }));
     h.world = res.worldLandmarks?.[i] || null;   // real-world 3D coords in metres
     h.seen = now;
-    if (mode === 'pinch') handlePinch(h); else handleStrings(h, now);
+    if (mode === 'pinch') handlePinch(h);
+    else if (mode === 'scribble') handleScribble(h);
+    else handleStrings(h, now);
   }
   for (const [key, h] of hands) {
     if (!seenKeys.has(key) && h.pts && now - h.seen > GRACE_MS) {
@@ -415,10 +421,11 @@ function draw(now) {
   }
 
   if (mode === 'pinch') drawPinchGuides();
+  if (mode === 'scribble') { updateScribble(now); drawScribbleScene(now); }
 
   // strings
   drawSongGuides(now);
-  for (const s of strings) drawString(s, now);
+  if (mode !== 'scribble') for (const s of strings) drawString(s, now);
   for (const h of hands.values()) {
     if (h.drawing) {
       const len = dist(h.drawing.a, h.drawing.b);
@@ -554,16 +561,34 @@ const HELP = {
     <b>Longer</b> = lower note, <b>shorter</b> = higher.<br>
     <b>Swipe</b> a fingertip across a string to pluck it — faster swipe, louder pluck.<br>
     Keys: Z undo · C clear`,
+  scribble: `<b>Scribble</b><br>
+    <b>Pinch</b> thumb + index and move to <b>draw</b> a glowing line in the air. Release to finish. A quick tap makes a single note.<br>
+    The pink <b>playhead</b> sweeps left → right and plays whatever it crosses: <b>higher = higher pitch</b>, left → right = time.<br>
+    Lines that cross the playhead together play as chords. Keys: Z undo · C clear`,
 };
 function setMode(m) {
   mode = m;
   for (const h of hands.values()) releaseHand(h);
   $('mPinch').classList.toggle('on', m === 'pinch');
   $('mString').classList.toggle('on', m === 'string');
+  $('mScrib').classList.toggle('on', m === 'scribble');
   $('help').innerHTML = HELP[m];
+  if (m !== 'scribble') stopScribVoices();
+  else {
+    playStart = performance.now(); scribPrevX = null;
+    if (!scribVisited && scaleName !== 'Pentatonic' && !songOn()) {
+      scaleName = 'Pentatonic'; updateScaleLabel();
+      for (const s of strings) s.midi = stringMidi(dist(s.a, s.b));
+      toast('Scale set to Pentatonic so every scribble sounds good. Press S to change.');
+    }
+    scribVisited = true;
+  }
 }
 $('mPinch').onclick = () => setMode('pinch');
 $('mString').onclick = () => setMode('string');
+$('mScrib').onclick = () => setMode('scribble');
+$('loopLen').oninput = e => { loopSec = parseFloat(e.target.value); $('loopVal').textContent = loopSec + 's'; };
+$('bSnap').onclick = () => { snapScale = !snapScale; $('bSnap').classList.toggle('on', snapScale); };
 function cycleScale() {
   scaleName = SCALE_NAMES[(SCALE_NAMES.indexOf(scaleName) + 1) % SCALE_NAMES.length];
   updateScaleLabel();
@@ -575,18 +600,204 @@ $('bScale').onclick = cycleScale;
 $('bCam').onclick = () => { showCam = !showCam; $('bCam').textContent = 'Camera: ' + (showCam ? 'on' : 'off'); };
 $('zoom').oninput = e => { zoom = parseFloat(e.target.value); $('zoomVal').textContent = Math.round(zoom * 100) + '%'; };
 $('sens').oninput = e => { PINCH_ON = parseFloat(e.target.value); PINCH_OFF = PINCH_ON + 0.12; };
-$('bUndo').onclick = () => strings.pop();
-$('bClear').onclick = () => strings.length = 0;
+const undo = () => { if (mode === 'scribble') { scribbles.pop(); } else strings.pop(); };
+const clearAll = () => { if (mode === 'scribble') { scribbles.length = 0; stopScribVoices(); } else strings.length = 0; };
+$('bUndo').onclick = undo;
+$('bClear').onclick = clearAll;
 window.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (k === '1') setMode('pinch');
   else if (k === '2') setMode('string');
-  else if (k === 'z') strings.pop();
-  else if (k === 'c') strings.length = 0;
+  else if (k === 'z') undo();
+  else if (k === 'c') clearAll();
+  else if (k === '4') setMode('scribble');
   else if (k === 's') cycleScale();
   else if (k === 'h') $('bCam').click();
   else if (k === '3') toggleSong();
 });
+
+// ---------- scribble mode: draw in the air, a playhead sweeps across and plays your drawing ----------
+// y = pitch, x = time (inspired by stereo.drift's scribble instrument)
+const scribbles = [];               // { id, pts: [{x,y}], dot, hit }
+const scribVoices = new Map();
+const SCRIB_OCT = 4;
+let scribbleId = 0, loopSec = 4, snapScale = true, playStart = performance.now(), scribPrevX = null, scribPlayX = 0, scribVisited = false;
+
+function scribRange() {
+  const r = coverRect();
+  return { r, x0: Math.max(0, r.ox), x1: Math.min(W, r.ox + r.dw), y0: Math.max(0, r.oy), y1: Math.min(H, r.oy + r.dh) };
+}
+function scribDegrees() { return SCALES[scaleName].length * SCRIB_OCT; }
+function degToY(d) { const { r } = scribRange(); return r.oy + r.dh * (1 - d / scribDegrees()); }
+function yToMidi(y) {
+  const { r } = scribRange();
+  const t = Math.min(1, Math.max(0, 1 - (y - r.oy) / r.dh));
+  const d = t * scribDegrees();
+  if (snapScale) return degreeToMidi(36 + rootPc, Math.round(d));
+  const f = Math.floor(d), fr = d - f;
+  const a = degreeToMidi(36 + rootPc, f), b = degreeToMidi(36 + rootPc, f + 1);
+  return a + (b - a) * fr;
+}
+
+// A sustained voice whose pitch can glide while the playhead rides along a line
+function glideVoice(midi) {
+  const t = ac.currentTime, f = midiFreq(midi);
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.15, t + 0.03);
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2600; lp.Q.value = 1.5;
+  const o1 = ac.createOscillator(); o1.type = 'sawtooth'; o1.frequency.value = f;
+  const o2 = ac.createOscillator(); o2.type = 'sine'; o2.frequency.value = f * 2;
+  const g1 = ac.createGain(); g1.gain.value = 0.3;
+  const g2 = ac.createGain(); g2.gain.value = 0.55;
+  const lfo = ac.createOscillator(); lfo.frequency.value = 5.5;
+  const lg = ac.createGain(); lg.gain.value = f * 0.005;
+  lfo.connect(lg); lg.connect(o1.frequency);
+  o1.connect(g1); g1.connect(lp); o2.connect(g2); g2.connect(lp); lp.connect(g); g.connect(master);
+  o1.start(t); o2.start(t); lfo.start(t);
+  let stopped = false;
+  return {
+    setMidi(m) {
+      const fq = midiFreq(m), now = ac.currentTime;
+      o1.frequency.setTargetAtTime(fq, now, 0.025); o2.frequency.setTargetAtTime(fq * 2, now, 0.025);
+    },
+    stop() {
+      if (stopped) return; stopped = true;
+      const t2 = ac.currentTime;
+      g.gain.cancelScheduledValues(t2);
+      g.gain.setValueAtTime(Math.max(g.gain.value, 0.0001), t2);
+      g.gain.exponentialRampToValueAtTime(0.0001, t2 + 0.25);
+      [o1, o2, lfo].forEach(o => o.stop(t2 + 0.3));
+    },
+  };
+}
+function stopScribVoices() { for (const v of scribVoices.values()) v.stop(); scribVoices.clear(); }
+
+function handleScribble(h) {
+  const p = h.pts, d = pinchDist(h, 8);
+  const pt = { x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 };
+  if (!h.drawPinch && d < PINCH_ON) {
+    h.drawPinch = true; h.scrib = { id: ++scribbleId, pts: [pt], hit: 0 };
+  } else if (h.drawPinch && d > PINCH_OFF) {
+    h.drawPinch = false; const s = h.scrib; h.scrib = null; if (s) finishScribble(s);
+  } else if (h.drawPinch && h.scrib) {
+    const last = h.scrib.pts[h.scrib.pts.length - 1];
+    if (dist(last, pt) > 4) h.scrib.pts.push(pt);
+  }
+}
+function finishScribble(s) {
+  const xs = s.pts.map(p => p.x), ys = s.pts.map(p => p.y);
+  const ext = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  s.dot = ext < 22;                       // a tap = a single plucked note
+  if (s.dot) s.pts = [s.pts[0]];
+  scribbles.push(s);
+  if (scribbles.length > 40) scribbles.shift();
+  const e = s.pts[s.pts.length - 1];
+  spark(e.x, e.y, 95, 12, 3);
+}
+
+function updateScribble(now) {
+  const { x0, x1 } = scribRange();
+  const phase = (((now - playStart) / 1000) % loopSec) / loopSec;
+  const px = x0 + (x1 - x0) * phase;
+  const prev = scribPrevX; scribPrevX = px; scribPlayX = px;
+  const wrapped = prev !== null && px < prev;
+  const active = new Set();
+  for (const s of scribbles) {
+    if (s.dot) {
+      const q = s.pts[0];
+      const crossed = prev !== null && (wrapped ? (q.x >= prev || q.x < px) : (q.x >= prev && q.x < px));
+      if (crossed) { pluck(Math.round(yToMidi(q.y)), 0.85); s.hit = now; spark(q.x, q.y, 95, 12, 3); }
+      continue;
+    }
+    const ys = [];
+    for (let i = 1; i < s.pts.length; i++) {
+      const a = s.pts[i - 1], b = s.pts[i];
+      if (a.x !== b.x && (a.x - px) * (b.x - px) <= 0) ys.push(a.y + (b.y - a.y) * (px - a.x) / (b.x - a.x));
+    }
+    ys.sort((a, b) => a - b);
+    const uniq = [];
+    for (const y of ys) if (!uniq.length || Math.abs(y - uniq[uniq.length - 1]) > 8) uniq.push(y);
+    uniq.forEach((y, k) => {
+      const key = s.id + ':' + k, m = yToMidi(y);
+      let v = scribVoices.get(key);
+      if (!v) {
+        if (scribVoices.size >= 8) return;
+        v = glideVoice(m); scribVoices.set(key, v); spark(px, y, 95, 8, 3);
+      } else v.setMidi(m);
+      active.add(key); s.hit = now;
+      if (Math.random() < 0.35) particles.push({ x: px, y, vx: (Math.random() - 0.5) * 2.5, vy: (Math.random() - 0.5) * 2.5, life: 1, hue: 95 });
+    });
+  }
+  for (const [k, v] of scribVoices) if (!active.has(k)) { v.stop(); scribVoices.delete(k); }
+}
+
+function tubePath(pts) {
+  ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length - 1; i++) {
+    ctx.quadraticCurveTo(pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) / 2, (pts[i].y + pts[i + 1].y) / 2);
+  }
+  if (pts.length > 1) ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+}
+// Glossy lime "glass tube" look
+function drawTube(s, now) {
+  const hot = s.hit && now - s.hit < 140;
+  ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  if (s.dot || s.pts.length === 1) {
+    const q = s.pts[0];
+    ctx.shadowColor = '#b6ff3b'; ctx.shadowBlur = hot ? 30 : 14;
+    ctx.fillStyle = '#3f8a0c'; ctx.beginPath(); ctx.ellipse(q.x, q.y, 12, 8.5, -0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = hot ? '#e2ff9a' : '#b4f948'; ctx.beginPath(); ctx.ellipse(q.x, q.y, 8.5, 5.5, -0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.beginPath(); ctx.ellipse(q.x - 3, q.y - 2.5, 3.2, 1.6, -0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.restore(); return;
+  }
+  tubePath(s.pts);
+  ctx.shadowColor = '#b6ff3b'; ctx.shadowBlur = hot ? 34 : 16;
+  ctx.strokeStyle = '#3a760b'; ctx.lineWidth = 15; ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = hot ? '#dcff8e' : '#a6f53a'; ctx.lineWidth = 9.5; ctx.stroke();
+  ctx.translate(1.5, 3); tubePath(s.pts);
+  ctx.strokeStyle = 'rgba(30,80,0,0.45)'; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.translate(-3.5, -5.5); tubePath(s.pts);
+  ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.restore();
+}
+
+function drawScribbleScene(now) {
+  const { x0, x1, y0, y1 } = scribRange();
+  const L = SCALES[scaleName].length, n = scribDegrees();
+  ctx.save();
+  ctx.font = '11px ui-monospace, monospace'; ctx.textAlign = 'left';
+  for (let d = 0; d <= n; d++) {
+    const y = degToY(d), root = d % L === 0;
+    ctx.strokeStyle = root ? 'rgba(255,255,255,.22)' : 'rgba(255,255,255,.05)';
+    ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
+    ctx.fillStyle = root ? 'rgba(255,255,255,.8)' : 'rgba(255,255,255,.42)';
+    ctx.fillText(noteName(degreeToMidi(36 + rootPc, d)), x0 + 8, y - 3);
+  }
+  for (let i = 1; i < 8; i++) {
+    const x = x0 + (x1 - x0) * i / 8;
+    ctx.strokeStyle = 'rgba(255,255,255,.035)'; ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.stroke();
+  }
+  ctx.restore();
+
+  for (const s of scribbles) drawTube(s, now);
+  for (const h of hands.values()) if (h.scrib) drawTube(h.scrib, now);
+
+  // playhead
+  ctx.save();
+  ctx.shadowColor = '#ff4fd8'; ctx.shadowBlur = 18;
+  ctx.strokeStyle = '#ff5fdc'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(scribPlayX, y0); ctx.lineTo(scribPlayX, y1); ctx.stroke();
+  ctx.shadowBlur = 0; ctx.strokeStyle = 'rgba(255,220,250,.9)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(scribPlayX, y0); ctx.lineTo(scribPlayX, y1); ctx.stroke();
+  // timer
+  const secs = Math.floor((now - playStart) / 1000);
+  ctx.fillStyle = 'rgba(255,255,255,.92)'; ctx.font = '300 38px -apple-system, "Segoe UI", sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText(`${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`, x1 - 18, y1 - 22);
+  ctx.restore();
+}
+
 setMode('pinch');
 
 // ---------- song mode ----------

@@ -20,6 +20,11 @@ and the sound is generated live with the Web Audio API.
 - Longer strings play lower notes, shorter ones higher.
 - Swipe a fingertip across a string to pluck it. A faster swipe plucks louder.
 
+**4 · Scribble**
+- Pinch thumb + index and move to draw a glowing line in the air. Release to finish. A quick tap makes a single note.
+- A pink playhead sweeps left → right and plays whatever it crosses: higher = higher pitch, left → right = time. Lines crossing it together play as chords.
+- **Scribble loop** sets how long one sweep takes. **Snap to scale** keeps every pitch in key (turn it off for smooth slides).
+
 **3 · Song (learn a song)**
 - Click **Load MIDI…** (or drag a `.mid` file onto the page). Try **Demo: Ode to Joy** to test.
 - The app detects the key, picks the melody track (change it in the dropdown), and fits the song into three octaves.
@@ -32,10 +37,10 @@ and the sound is generated live with the Web Audio API.
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` | Pinch notes / Strings mode |
+| `1` / `2` / `4` | Pinch notes / Strings / Scribble mode |
 | `S` | Cycle scale (Major, Minor, Pentatonic) |
-| `Z` | Undo last string |
-| `C` | Clear strings |
+| `Z` | Undo last string or scribble |
+| `C` | Clear strings or scribbles |
 | `H` | Hide / show camera feed |
 | `3` | Show / hide song panel |
 
