@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air Instrument</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #05060a; overflow: hidden;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif; color: #e8ecf5; }
+  video { display: none; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { position: fixed; top: 14px; left: 14px; right: 14px; display: flex; gap: 10px;
+    align-items: flex-start; justify-content: space-between; pointer-events: none; }
+  .panel { pointer-events: auto; background: rgba(12,14,22,.72); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,.08); border-radius: 12px; padding: 10px 12px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  button { background: rgba(255,255,255,.07); color: #e8ecf5; border: 1px solid rgba(255,255,255,.12);
+    border-radius: 8px; padding: 7px 11px; font-size: 13px; cursor: pointer; }
+  button:hover { background: rgba(255,255,255,.14); }
+  button.on { background: #5b8cff; border-color: #5b8cff; color: #fff; }
+  #help { font-size: 12.5px; line-height: 1.5; max-width: 330px; color: #b8c0d4; }
+  #help b { color: #fff; }
+  #status { font-size: 12px; color: #8a93a8; margin-top: 6px; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 16px; background: radial-gradient(ellipse at center, #121a33 0%, #05060a 70%); z-index: 10; text-align: center; padding: 20px; }
+  #start h1 { margin: 0; font-size: 42px; letter-spacing: -1px; }
+  #start p { margin: 0; color: #9aa3b8; max-width: 440px; line-height: 1.5; }
+  #start button { font-size: 17px; padding: 12px 26px; background: #5b8cff; border: none; border-radius: 12px; }
+  #err { color: #ff8a8a; max-width: 480px; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <div class="panel">
+    <div class="row">
+      <button id="mPinch" class="on">1 · Pinch notes</button>
+      <button id="mString">2 · Strings</button>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <button id="bScale">Scale: Major</button>
+      <button id="bCam">Camera: on</button>
+      <button id="bUndo">Undo string</button>
+      <button id="bClear">Clear strings</button>
+    </div>
+    <div class="row" style="margin-top:6px;font-size:12px;color:#b8c0d4">
+      Zoom <input id="zoom" type="range" min="0.6" max="1.4" step="0.05" value="1" style="width:110px"> <span id="zoomVal">100%</span>
+      &nbsp; Pinch sensitivity <input id="sens" type="range" min="0.18" max="0.5" step="0.01" value="0.30" style="width:110px">
+    </div>
+    <div id="status">Loading…</div>
+  </div>
+  <div class="panel" id="help"></div>
+</div>
+
+<div id="start">
+  <h1>Air Instrument</h1>
+  <p>Play notes by pinching your fingers, or draw glowing strings in the air and pluck them.
+     Sit about an arm's length from the camera in decent light.</p>
+  <button id="go">Start (allow camera)</button>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ---------- setup ----------
+const video = document.getElementById('cam');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const $ = id => document.getElementById(id);
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- music ----------
+const SCALES = {
+  Major: [0, 2, 4, 5, 7, 9, 11],
+  Minor: [0, 2, 3, 5, 7, 8, 10],
+  Pentatonic: [0, 2, 4, 7, 9],
+};
+const SCALE_NAMES = Object.keys(SCALES);
+let scaleName = 'Major';
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const noteName = m => NOTE_NAMES[m % 12] + (Math.floor(m / 12) - 1);
+const midiFreq = m => 440 * Math.pow(2, (m - 69) / 12);
+function degreeToMidi(base, deg) {
+  const s = SCALES[scaleName];
+  return base + s[((deg % s.length) + s.length) % s.length] + 12 * Math.floor(deg / s.length);
+}
+
+// ---------- audio ----------
+let ac, master;
+function initAudio() {
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  master = ac.createGain(); master.gain.value = 0.8;
+  const comp = ac.createDynamicsCompressor();
+  const reverb = ac.createConvolver();
+  const len = ac.sampleRate * 2.6;
+  const imp = ac.createBuffer(2, len, ac.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = imp.getChannelData(ch);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
+  }
+  reverb.buffer = imp;
+  const wet = ac.createGain(); wet.gain.value = 0.32;
+  master.connect(comp); master.connect(reverb); reverb.connect(wet); wet.connect(comp);
+  comp.connect(ac.destination);
+}
+
+// Held note (sustains while the pinch is held)
+function noteOn(midi) {
+  const t = ac.currentTime, f = midiFreq(midi);
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(0.32, t + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.14, t + 0.5);
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = Math.min(f * 6, 12000);
+  const o1 = ac.createOscillator(); o1.type = 'triangle'; o1.frequency.value = f;
+  const o2 = ac.createOscillator(); o2.type = 'sine'; o2.frequency.value = f * 2;
+  const g2 = ac.createGain(); g2.gain.value = 0.25;
+  o1.connect(lp); o2.connect(g2); g2.connect(lp); lp.connect(g); g.connect(master);
+  o1.start(t); o2.start(t);
+  let stopped = false;
+  return {
+    stop() {
+      if (stopped) return; stopped = true;
+      const t2 = ac.currentTime;
+      g.gain.cancelScheduledValues(t2);
+      g.gain.setValueAtTime(Math.max(g.gain.value, 0.0001), t2);
+      g.gain.exponentialRampToValueAtTime(0.0001, t2 + 0.7);
+      o1.stop(t2 + 0.75); o2.stop(t2 + 0.75);
+    }
+  };
+}
+
+// Plucked string (Karplus-Strong), cached per pitch
+const ksCache = new Map();
+function ksBuffer(midi) {
+  if (ksCache.has(midi)) return ksCache.get(midi);
+  const sr = ac.sampleRate, f = midiFreq(midi);
+  const len = Math.floor(sr * 3.5);
+  const buf = ac.createBuffer(1, len, sr);
+  const d = buf.getChannelData(0);
+  const N = Math.max(2, Math.round(sr / f));
+  const ring = new Float32Array(N);
+  for (let i = 0; i < N; i++) ring[i] = Math.random() * 2 - 1;
+  const r = f > 600 ? 0.9975 : f > 300 ? 0.998 : 0.9985;
+  let idx = 0;
+  for (let i = 0; i < len; i++) {
+    const nx = idx + 1 === N ? 0 : idx + 1;
+    d[i] = ring[idx];
+    ring[idx] = r * 0.5 * (ring[idx] + ring[nx]);
+    idx = nx;
+  }
+  ksCache.set(midi, buf);
+  return buf;
+}
+function pluck(midi, vel) {
+  const src = ac.createBufferSource(); src.buffer = ksBuffer(midi);
+  const g = ac.createGain(); g.gain.value = 0.55 * vel;
+  src.connect(g); g.connect(master); src.start();
+}
+
+// ---------- hand tracking ----------
+let landmarker = null;
+async function loadTracker() {
+  const fileset = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = (delegate) => ({
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate,
+    },
+    runningMode: "VIDEO", numHands: 2,
+    minHandDetectionConfidence: 0.6, minHandPresenceConfidence: 0.6, minTrackingConfidence: 0.5,
+  });
+  try { landmarker = await HandLandmarker.createFromOptions(fileset, opts("GPU")); }
+  catch (e) { landmarker = await HandLandmarker.createFromOptions(fileset, opts("CPU")); }
+}
+const CONNECTIONS = HandLandmarker.HAND_CONNECTIONS;
+const FINGERTIPS = [8, 12, 16, 20];      // index, middle, ring, pinky
+const FINGER_LABEL = ['I', 'M', 'R', 'P'];
+
+// Map a normalized landmark to mirrored screen coords (video drawn with "cover")
+function coverRect() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.min(W / vw, H / vh) * zoom;   // fit whole camera image ("contain"), no cropping
+  const dw = vw * s, dh = vh * s;
+  return { dw, dh, ox: (W - dw) / 2, oy: (H - dh) / 2 };
+}
+function toScreen(lm, r) { return { x: r.ox + (1 - lm.x) * r.dw, y: r.oy + lm.y * r.dh }; }
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+let zoom = 1;
+// Octave zones are thirds of the camera image, measured at the middle knuckle (landmark 9)
+const ZONE_HI = 0.36, ZONE_LO = 0.64;
+function octaveOf(p) {
+  const r = coverRect();
+  const y = (p[9].y - r.oy) / r.dh;
+  return y < ZONE_HI ? 1 : y > ZONE_LO ? -1 : 0;
+}
+
+// ---------- state ----------
+let mode = 'pinch';
+let showCam = true;
+const hands = new Map();   // key: handedness label -> state
+const strings = [];
+const particles = [];
+let PINCH_ON = 0.30, PINCH_OFF = 0.42;
+
+function newHandState() {
+  return { pts: null, pinch: [false, false, false, false], voices: [null, null, null, null],
+           midi: [0, 0, 0, 0], prevTips: {}, drawing: null, drawPinch: false, seen: 0 };
+}
+function releaseHand(h) {
+  h.voices.forEach((v, i) => { if (v) v.stop(); h.voices[i] = null; h.pinch[i] = false; });
+  h.drawing = null; h.drawPinch = false;
+}
+
+function spark(x, y, hue, n = 14, power = 4) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = Math.random() * power + 1;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1, hue });
+  }
+}
+
+function stringMidi(len) {
+  const s = SCALES[scaleName];
+  const steps = s.length * 3;
+  const t = Math.min(1, Math.max(0, (len - 80) / (Math.min(W, 1400) * 0.75 - 80)));
+  const deg = Math.round((1 - t) * (steps - 1));  // long string = low note
+  return degreeToMidi(48, deg);
+}
+
+function segIntersect(p1, p2, p3, p4) {
+  const d = (p2.x - p1.x) * (p4.y - p3.y) - (p2.y - p1.y) * (p4.x - p3.x);
+  if (Math.abs(d) < 1e-6) return false;
+  const u = ((p3.x - p1.x) * (p4.y - p3.y) - (p3.y - p1.y) * (p4.x - p3.x)) / d;
+  const v = ((p3.x - p1.x) * (p2.y - p1.y) - (p3.y - p1.y) * (p2.x - p1.x)) / d;
+  return u >= 0 && u <= 1 && v >= 0 && v <= 1;
+}
+
+// ---------- per-frame logic ----------
+// One Euro filter: heavy smoothing when the hand is still (kills jitter),
+// light smoothing when it moves fast (keeps latency low).
+class OneEuro {
+  constructor(minCutoff = 1.6, beta = 0.012, dCutoff = 1.0) {
+    this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff;
+    this.x = null; this.dx = 0; this.t = 0;
+  }
+  static alpha(cutoff, dt) { const tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); }
+  filter(v, t) {
+    if (this.x === null) { this.x = v; this.t = t; return v; }
+    const dt = Math.max(1e-3, (t - this.t) / 1000); this.t = t;
+    const dv = (v - this.x) / dt;
+    this.dx += OneEuro.alpha(this.dCutoff, dt) * (dv - this.dx);
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
+    this.x += OneEuro.alpha(cutoff, dt) * (v - this.x);
+    return this.x;
+  }
+}
+const GRACE_MS = 220;   // keep a hand "alive" through brief tracking dropouts
+
+function processResult(res, now) {
+  const r = coverRect();
+  const seenKeys = new Set();
+  const n = res && res.landmarks ? res.landmarks.length : 0;
+  for (let i = 0; i < n; i++) {
+    let key = res.handedness?.[i]?.[0]?.categoryName || ('H' + i);
+    if (seenKeys.has(key)) key = key + i;
+    seenKeys.add(key);
+    if (!hands.has(key)) hands.set(key, newHandState());
+    const h = hands.get(key);
+    if (!h.filters) h.filters = Array.from({ length: 21 }, () => [new OneEuro(), new OneEuro()]);
+    const raw = res.landmarks[i].map(lm => toScreen(lm, r));
+    h.pts = raw.map((p, j) => ({ x: h.filters[j][0].filter(p.x, now), y: h.filters[j][1].filter(p.y, now) }));
+    h.world = res.worldLandmarks?.[i] || null;   // real-world 3D coords in metres
+    h.seen = now;
+    if (mode === 'pinch') handlePinch(h); else handleStrings(h, now);
+  }
+  for (const [key, h] of hands) {
+    if (!seenKeys.has(key) && h.pts && now - h.seen > GRACE_MS) {
+      releaseHand(h); h.pts = null; h.prevTips = {}; h.filters = null;
+    }
+  }
+}
+
+function handScale(p) { return Math.max(20, dist(p[0], p[9])); }
+
+// Pinch distance between thumb tip and another tip, normalised so ~1.0 = one "hand unit".
+// Uses 3D world landmarks when available (works even when the hand is tilted
+// or fingers overlap on screen), falls back to 2D screen distance.
+function pinchDist(h, tip) {
+  const w = h.world;
+  if (w) {
+    const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    return d3(w[4], w[tip]) / Math.max(0.03, d3(w[0], w[9]));
+  }
+  return dist(h.pts[4], h.pts[tip]) / handScale(h.pts);
+}
+
+function handlePinch(h) {
+  const p = h.pts;
+  const d = FINGERTIPS.map(t => pinchDist(h, t));
+  const minIdx = d.indexOf(Math.min(...d));
+  const leftSide = p[9].x < W / 2;
+  const octave = octaveOf(p);
+  h.octave = octave;
+  for (let f = 0; f < 4; f++) {
+    if (!h.pinch[f] && d[f] < PINCH_ON && f === minIdx) {
+      const deg = (leftSide ? 0 : 4) + f;
+      const midi = degreeToMidi(60 + 12 * octave, deg);
+      h.pinch[f] = true; h.midi[f] = midi; h.voices[f] = noteOn(midi);
+      const m = { x: (p[4].x + p[FINGERTIPS[f]].x) / 2, y: (p[4].y + p[FINGERTIPS[f]].y) / 2 };
+      spark(m.x, m.y, 200 + f * 35, 18, 5);
+    } else if (h.pinch[f] && d[f] > PINCH_OFF) {
+      h.pinch[f] = false; if (h.voices[f]) h.voices[f].stop(); h.voices[f] = null;
+    }
+  }
+}
+
+function handleStrings(h, now) {
+  const p = h.pts;
+  const d = pinchDist(h, 8);
+  const pinchPt = { x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 };
+  if (!h.drawPinch && d < PINCH_ON) {
+    h.drawPinch = true; h.drawing = { a: pinchPt, b: pinchPt };
+  } else if (h.drawPinch && d > PINCH_OFF) {
+    h.drawPinch = false;
+    const s = h.drawing; h.drawing = null;
+    if (s && dist(s.a, s.b) > 60) {
+      const midi = stringMidi(dist(s.a, s.b));
+      strings.push({ a: s.a, b: s.b, midi, vib: 0, hue: (midi * 23) % 360, cool: {} });
+      if (strings.length > 24) strings.shift();
+      pluck(midi, 0.6); strings[strings.length - 1].vib = 10;
+      spark((s.a.x + s.b.x) / 2, (s.a.y + s.b.y) / 2, (midi * 23) % 360, 20, 4);
+    }
+  } else if (h.drawPinch && h.drawing) {
+    h.drawing.b = pinchPt;
+  }
+
+  // Pluck: fingertips crossing strings (not while this hand is drawing)
+  for (const t of [8, 12, 16]) {
+    const cur = p[t], prev = h.prevTips[t];
+    h.prevTips[t] = { x: cur.x, y: cur.y };
+    if (h.drawPinch || !prev) continue;
+    const moved = dist(prev, cur);
+    if (moved < 3) continue;
+    for (const s of strings) {
+      const ck = t;
+      if (s.cool[ck] && now - s.cool[ck] < 160) continue;
+      if (segIntersect(prev, cur, s.a, s.b)) {
+        s.cool[ck] = now;
+        const vel = Math.min(1, Math.max(0.3, moved / 35));
+        pluck(s.midi, vel);
+        s.vib = 6 + 16 * vel;
+        spark(cur.x, cur.y, s.hue, 10, 3 + 3 * vel);
+      }
+    }
+  }
+}
+
+// ---------- drawing ----------
+function draw(now) {
+  ctx.fillStyle = '#05060a'; ctx.fillRect(0, 0, W, H);
+  if (showCam && video.readyState >= 2) {
+    const r = coverRect();
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, W - r.ox - r.dw, r.oy, r.dw, r.dh);
+    ctx.restore();
+    ctx.fillStyle = 'rgba(5,6,12,0.55)'; ctx.fillRect(0, 0, W, H);
+  }
+
+  if (mode === 'pinch') drawPinchGuides();
+
+  // strings
+  for (const s of strings) drawString(s, now);
+  for (const h of hands.values()) {
+    if (h.drawing) {
+      const len = dist(h.drawing.a, h.drawing.b);
+      drawString({ a: h.drawing.a, b: h.drawing.b, midi: stringMidi(len), vib: 0,
+                   hue: (stringMidi(len) * 23) % 360, preview: true }, now);
+    }
+  }
+
+  // hands
+  for (const h of hands.values()) if (h.pts) drawHand(h);
+
+  // particles
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const q = particles[i];
+    q.x += q.vx; q.y += q.vy; q.vx *= 0.94; q.vy *= 0.94; q.life -= 0.025;
+    if (q.life <= 0) { particles.splice(i, 1); continue; }
+    ctx.fillStyle = `hsla(${q.hue},100%,70%,${q.life})`;
+    ctx.beginPath(); ctx.arc(q.x, q.y, 2.2 * q.life + 0.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawPinchGuides() {
+  const r = coverRect();
+  const x0 = Math.max(0, r.ox), x1 = Math.min(W, r.ox + r.dw);
+  const y0 = Math.max(0, r.oy), y1 = Math.min(H, r.oy + r.dh);
+  const yHi = r.oy + r.dh * ZONE_HI, yLo = r.oy + r.dh * ZONE_LO;
+  const zones = [
+    { oct: 1, top: y0, bot: yHi, label: 'HIGH', hue: 280 },
+    { oct: 0, top: yHi, bot: yLo, label: 'MIDDLE', hue: 200 },
+    { oct: -1, top: yLo, bot: y1, label: 'LOW', hue: 150 },
+  ];
+  const active = new Set([...hands.values()].filter(h => h.pts).map(h => octaveOf(h.pts)));
+  ctx.save();
+  for (const z of zones) {
+    const on = active.has(z.oct);
+    ctx.fillStyle = `hsla(${z.hue},80%,60%,${on ? 0.12 : 0.04})`;
+    ctx.fillRect(x0, z.top, x1 - x0, z.bot - z.top);
+    ctx.fillStyle = `hsla(${z.hue},90%,75%,${on ? 0.9 : 0.35})`;
+    ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(z.label + ' octave', x0 + 12, z.bot - 12);
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.setLineDash([6, 8]); ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x0, yHi); ctx.lineTo(x1, yHi);
+  ctx.moveTo(x0, yLo); ctx.lineTo(x1, yLo);
+  ctx.moveTo(W / 2, y0); ctx.lineTo(W / 2, y1);
+  ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawHand(h) {
+  const p = h.pts;
+  ctx.save();
+  ctx.lineWidth = 2.5; ctx.strokeStyle = 'rgba(120,255,170,0.75)';
+  ctx.shadowColor = 'rgba(120,255,170,0.8)'; ctx.shadowBlur = 8;
+  ctx.beginPath();
+  for (const c of CONNECTIONS) { ctx.moveTo(p[c.start].x, p[c.start].y); ctx.lineTo(p[c.end].x, p[c.end].y); }
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  for (let i = 0; i < 21; i++) {
+    ctx.fillStyle = i === 4 ? '#ffd166' : 'rgba(255,90,90,0.9)';
+    ctx.beginPath(); ctx.arc(p[i].x, p[i].y, i === 4 ? 5 : 3.5, 0, Math.PI * 2); ctx.fill();
+  }
+
+  if (mode === 'pinch') {
+    const leftSide = p[9].x < W / 2;
+    const octave = octaveOf(p);
+    ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center';
+    FINGERTIPS.forEach((t, f) => {
+      const midi = h.pinch[f] ? h.midi[f] : degreeToMidi(60 + 12 * octave, (leftSide ? 0 : 4) + f);
+      const on = h.pinch[f];
+      const lx = p[t].x, ly = p[t].y - 18;
+      ctx.fillStyle = on ? `hsla(${200 + f * 35},100%,65%,0.95)` : 'rgba(10,12,20,0.7)';
+      ctx.beginPath(); ctx.arc(lx, ly, on ? 17 : 14, 0, Math.PI * 2); ctx.fill();
+      if (on) { ctx.shadowColor = `hsl(${200 + f * 35},100%,65%)`; ctx.shadowBlur = 20; ctx.fill(); ctx.shadowBlur = 0; }
+      ctx.fillStyle = '#fff'; ctx.fillText(noteName(midi).replace(/-?\d+$/, ''), lx, ly + 4.5);
+    });
+  } else if (h.drawPinch) {
+    const m = { x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 };
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(m.x, m.y, 10, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawString(s, now) {
+  const { a, b } = s;
+  const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len, ny = dx / len;
+  const segs = 40;
+  const wob = Math.sin(now * 0.06 * (1 + (s.midi % 12) / 12));
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const [w, alpha, blur] of [[6, 0.18, 18], [2, 0.95, 6]]) {
+    ctx.strokeStyle = s.preview ? `rgba(255,255,255,${alpha * 0.6})` : `hsla(${s.hue},100%,72%,${alpha})`;
+    ctx.lineWidth = w; ctx.shadowColor = `hsl(${s.hue},100%,65%)`; ctx.shadowBlur = blur;
+    if (s.preview) ctx.setLineDash([8, 8]);
+    ctx.beginPath();
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const off = s.vib * Math.sin(Math.PI * t) * wob;
+      const x = a.x + dx * t + nx * off, y = a.y + dy * t + ny * off;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.shadowBlur = 0; ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = '#fff';
+  for (const e of [a, b]) { ctx.beginPath(); ctx.arc(e.x, e.y, 4, 0, Math.PI * 2); ctx.fill(); }
+  ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillText(noteName(s.midi), (a.x + b.x) / 2 + nx * 18, (a.y + b.y) / 2 + ny * 18);
+  ctx.restore();
+  if (!s.preview) s.vib *= 0.93;
+}
+
+// ---------- UI ----------
+const HELP = {
+  pinch: `<b>Pinch notes</b><br>
+    Touch your <b>thumb</b> to a finger to play a note — hold the pinch to hold the note.<br>
+    Hand on the <b>left half</b> of the screen: C D E F · <b>right half</b>: G A B C.<br>
+    Raise or lower your hand to change <b>octave</b>.`,
+  string: `<b>Strings</b><br>
+    <b>Pinch</b> thumb + index, drag, and release to stretch a string of light.<br>
+    <b>Longer</b> = lower note, <b>shorter</b> = higher.<br>
+    <b>Swipe</b> a fingertip across a string to pluck it — faster swipe, louder pluck.<br>
+    Keys: Z undo · C clear`,
+};
+function setMode(m) {
+  mode = m;
+  for (const h of hands.values()) releaseHand(h);
+  $('mPinch').classList.toggle('on', m === 'pinch');
+  $('mString').classList.toggle('on', m === 'string');
+  $('help').innerHTML = HELP[m];
+}
+$('mPinch').onclick = () => setMode('pinch');
+$('mString').onclick = () => setMode('string');
+function cycleScale() {
+  scaleName = SCALE_NAMES[(SCALE_NAMES.indexOf(scaleName) + 1) % SCALE_NAMES.length];
+  $('bScale').textContent = 'Scale: ' + scaleName;
+  for (const s of strings) s.midi = stringMidi(dist(s.a, s.b));
+}
+$('bScale').onclick = cycleScale;
+$('bCam').onclick = () => { showCam = !showCam; $('bCam').textContent = 'Camera: ' + (showCam ? 'on' : 'off'); };
+$('zoom').oninput = e => { zoom = parseFloat(e.target.value); $('zoomVal').textContent = Math.round(zoom * 100) + '%'; };
+$('sens').oninput = e => { PINCH_ON = parseFloat(e.target.value); PINCH_OFF = PINCH_ON + 0.12; };
+$('bUndo').onclick = () => strings.pop();
+$('bClear').onclick = () => strings.length = 0;
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === '1') setMode('pinch');
+  else if (k === '2') setMode('string');
+  else if (k === 'z') strings.pop();
+  else if (k === 'c') strings.length = 0;
+  else if (k === 's') cycleScale();
+  else if (k === 'h') $('bCam').click();
+});
+setMode('pinch');
+
+// ---------- main loop ----------
+let lastVideoTime = -1, frames = 0, fpsT = performance.now(), fps = 0;
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now();
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const res = landmarker.detectForVideo(video, now);
+    processResult(res, now);
+    frames++;
+  }
+  if (now - fpsT > 1000) {
+    fps = frames; frames = 0; fpsT = now;
+    $('status').textContent = `Tracking ${fps} fps · ${[...hands.values()].filter(h => h.pts).length} hand(s) · ${strings.length} string(s)`;
+  }
+  draw(now);
+}
+
+$('go').onclick = async () => {
+  const go = $('go'), err = $('err');
+  go.disabled = true; go.textContent = 'Starting…'; err.textContent = '';
+  try {
+    initAudio();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 }, facingMode: 'user' }, audio: false });
+    video.srcObject = stream; await video.play();
+    go.textContent = 'Loading hand tracking…';
+    await loadTracker();
+    $('start').style.display = 'none';
+    loop();
+  } catch (e) {
+    console.error(e);
+    go.disabled = false; go.textContent = 'Try again';
+    err.textContent = (e && e.name === 'NotAllowedError')
+      ? 'Camera permission was blocked — allow it in the address bar and try again.'
+      : 'Could not start: ' + (e && e.message ? e.message : e) + '. Make sure you are online (the hand-tracking model downloads on first run).';
+  }
+};
+</script>
+</body>
+</html>
