@@ -5,6 +5,8 @@ let model = null, cache = null, tokens = [], last = null;
 const steers = {};          // name -> { layer, vec(unit), ref, strength, coef }
 let locks = new Set(), lockGain = 4;
 const CACHE_NAME = 'llm-visualized-v1';
+// Strength 1 adds ~12% of the residual stream's size; around 4 (~50%) the model starts to lose coherence.
+const STEER_SCALE = 0.12;
 const post = (type, data = {}) => postMessage({ type, ...data });
 
 async function fetchCached(url, label) {
@@ -119,13 +121,13 @@ const handlers = {
     for (let i = 0; i < model.d; i++) vec[i] /= n;
     const ref = (Math.sqrt(na) + Math.sqrt(nb)) / 2;   // typical size of the residual stream at this layer
     steers[name] = { layer, vec, ref, strength: strength || 0, coef: 0 };
-    steers[name].coef = steers[name].strength * ref * 0.25;
+    steers[name].coef = steers[name].strength * ref * STEER_SCALE;
     post('steerReady', { name });
   },
 
   setStrength({ name, strength }) {
     const s = steers[name]; if (!s) return;
-    s.strength = strength; s.coef = strength * s.ref * 0.25;
+    s.strength = strength; s.coef = strength * s.ref * STEER_SCALE;
   },
 
   clearSteer({ name }) { delete steers[name]; },

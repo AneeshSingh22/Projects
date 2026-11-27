@@ -285,7 +285,16 @@ function renderNext(top, pick) {
   }).join('');
   if (pick) $('lastPick').textContent = `last pick: "${show(pick.text)}" (${(pick.p * 100).toFixed(1)}% likely)`;
 }
-const dec = id => tok.decode([id], { skip_special_tokens: false, clean_up_tokenization_spaces: false });
+const DOPT = { skip_special_tokens: false, clean_up_tokenization_spaces: false };
+const dec = id => tok.decode([id], DOPT);
+// Text for token i in context, so multi-byte characters (emoji etc.) split across tokens render correctly
+function tokText(ids, i) {
+  const single = dec(ids[i]);
+  if (!single.includes('\uFFFD')) return single;
+  const k = Math.max(0, i - 3);
+  const a = tok.decode(ids.slice(k, i + 1), DOPT), b = tok.decode(ids.slice(k, i), DOPT);
+  return a.startsWith(b) ? a.slice(b.length) : single;
+}
 const escapeHtml = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 function updateTimeline() {
@@ -309,7 +318,7 @@ async function playLoop() {
     const m = await call('step', { temperature: temp(), topk: 40 }, ['token', 'eos', 'full']);
     if (m.type === 'eos') { playing = false; toast('The model chose to end the story (end-of-text token).'); break; }
     if (m.type === 'full') { playing = false; toast('Context is full. Rewind or start a new story.'); break; }
-    const t = { id: m.id, text: dec(m.id), prompt: false };
+    const t = { id: m.id, text: tokText([...toks.map(x => x.id), m.id], toks.length), prompt: false };
     toks.push(t); addSpan(t, toks.length - 1);
     applyState(m, { text: t.text, p: m.p });
     tps.push(performance.now()); if (tps.length > 20) tps.shift();
@@ -320,7 +329,7 @@ async function playLoop() {
   setButtons();
 }
 const tps = [];
-function startPlay() { if (playing) return; playing = true; setButtons(); loopPromise = playLoop(); }
+function startPlay() { if (playing) return; playing = true; tps.length = 0; setButtons(); loopPromise = playLoop(); }
 async function pause() { playing = false; if (loopPromise) await loopPromise; setButtons(); }
 async function withPause(fn, resume = true) {
   const was = playing; await pause(); await fn(); if (was && resume) startPlay();
@@ -341,7 +350,7 @@ async function newStory() {
   await withPause(async () => {
     const ids = tok.encode($('prompt').value.trim() || 'Once upon a time');
     locks.clear(); send('setLocks', { positions: [], gain: +$('lockGain').value });
-    toks = ids.map(id => ({ id, text: dec(id), prompt: true }));
+    toks = ids.map((id, i) => ({ id, text: tokText(ids, i), prompt: true }));
     promptLen = toks.length;
     renderAll();
     const m = await call('reset', { ids, temperature: temp() }, ['state']);
