@@ -1,0 +1,12 @@
+# Phase 1 (tracking data -> plays)
+numpy
+pandas
+scipy
+matplotlib
+py7zr
+
+# Phase 2 (broadcast video -> tracking), install when you get there
+# ultralytics       # YOLO detection / pose / keypoints
+# supervision       # trackers (ByteTrack), annotators, homography helpers
+# opencv-python
+# nba_api           # play-by-play for current seasons

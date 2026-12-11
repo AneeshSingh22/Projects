@@ -15,6 +15,7 @@ My personal completed projects.
 - [Molecular Solubility Prediction (Python)](./Molecular%20Solubility%20Prediction%20%28Python%29)
 - [NBA Home Court Advantage](./NBA%20Home%20Court%20Advantage)
 - [NBA Player Analysis (R)](./NBA%20Player%20Analysis%20%28R%29)
+- [nba-playbook-decoder](./nba-playbook-decoder)
 - [personal-health-app](./personal-health-app)
 - [plate-restaurant-tracker](./plate-restaurant-tracker)
 - [scrollwise](./scrollwise)

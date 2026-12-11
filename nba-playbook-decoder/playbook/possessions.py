@@ -1,0 +1,219 @@
+"""Cut out the possession that follows each timeout ("after timeout", ATO).
+
+For every timeout we take the tracking from a short lead-in before the inbound
+(the clock is stopped while the play is being set up) until the possession ends
+(shot or turnover from play-by-play), capped at `max_seconds`. Coordinates are
+flipped so the offense always attacks the basket on the right (x = 88.75, y = 25).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from .pbp import MADE, MISS, next_possession_end, timeouts
+from .sportvu import COURT_LENGTH, COURT_WIDTH, Game
+
+LATE_CLOSE_SECONDS = 120   # last 2 minutes of the 4th quarter or overtime...
+LATE_CLOSE_MARGIN = 5      # ...with the score within 5
+STOPPED_MOMENTS = 25       # clock frozen for 1 s (25 Hz) = dead ball
+MAX_MISSED_START = 4.0     # tracking may start a few seconds after the inbound
+
+
+@dataclass
+class Possession:
+    game_id: str
+    date: str
+    period: int
+    clock_s: float              # game clock when the timeout was called
+    offense_id: int
+    offense: str                # team abbreviation
+    defense: str
+    caller: str                 # who called the timeout ("" for official/TV timeouts)
+    late_close: bool
+    outcome: str                # play-by-play text of the possession's end
+    t: np.ndarray               # (T,) seconds since the start of the clip
+    off_ids: np.ndarray         # (5,) offensive player ids
+    off_xy: np.ndarray          # (T, 5, 2) offense positions, normalized
+    def_xy: np.ndarray          # (T, 5, 2) defense positions, normalized
+    ball_xy: np.ndarray         # (T, 2) ball position, normalized
+    inbound_i: int = 0          # index into t where the game clock starts running
+
+    @property
+    def inbound_t(self) -> float:
+        return float(self.t[self.inbound_i])
+
+    @property
+    def frontcourt(self) -> bool:
+        """Ball inbounded in the frontcourt (sideline/baseline out of bounds play)."""
+        x = self.ball_xy[max(self.inbound_i - 5, 0): self.inbound_i + 5, 0]
+        return bool(np.nanmean(x) > 47) if np.any(~np.isnan(x)) else False
+
+    @property
+    def label(self) -> str:
+        m, s = divmod(int(self.clock_s), 60)
+        tag = " LATE+CLOSE" if self.late_close else ""
+        return f"{self.date} {self.offense} vs {self.defense} Q{self.period} {m}:{s:02d}{tag}"
+
+
+def _track(game: Game, idx: np.ndarray, pid: int) -> np.ndarray:
+    """(T, 2) track for one player over the moment indices, gaps linearly filled."""
+    out = np.full((len(idx), 2), np.nan)
+    for k, i in enumerate(idx):
+        hit = np.where(game.player_ids[i] == pid)[0]
+        if len(hit):
+            out[k] = game.xy[i, hit[0]]
+    for d in range(2):
+        col = out[:, d]
+        ok = ~np.isnan(col)
+        if ok.sum() >= 2:
+            out[:, d] = np.interp(np.arange(len(col)), np.where(ok)[0], col[ok])
+    return out
+
+
+def _inbound_index(gc: np.ndarray, wall: np.ndarray, clock: float) -> int | None:
+    """Index where the game clock restarts after the timeout.
+
+    The logs usually drop the dead time entirely (a wall-clock gap of a minute or
+    more) and sometimes keep a frozen-clock stretch instead. Play-by-play clocks
+    are whole seconds and the first second or two after the restart can be
+    missing, so we accept a restart a few seconds below the timeout time."""
+    dead = False   # are we inside a dead-ball stretch (gap or frozen clock)?
+    frozen_run = 0
+    for k in range(1, len(gc) - 1):
+        if wall[k] - wall[k - 1] > 2000:
+            dead = True
+        frozen_run = frozen_run + 1 if abs(gc[k] - gc[k - 1]) < 1e-3 else 0
+        if frozen_run >= STOPPED_MOMENTS:
+            dead = True
+        running = gc[k + 1] < gc[k] - 1e-3
+        if dead and running:
+            if clock - MAX_MISSED_START <= gc[k] <= clock + 1.0:
+                return k
+            dead = False
+        if gc[k] < clock - MAX_MISSED_START:
+            break
+    return None
+
+
+def _ball_handler_team(game: Game, idx: np.ndarray) -> int | None:
+    """Team of whoever is closest to the ball most often (ball near the floor)."""
+    votes: dict[int, int] = {}
+    for i in idx:
+        b = game.ball[i]
+        if np.isnan(b[0]) or b[2] > 9:
+            continue
+        d = np.linalg.norm(game.xy[i] - b[:2], axis=1)
+        if np.all(np.isnan(d)):
+            continue
+        j = int(np.nanargmin(d))
+        if d[j] < 4:
+            votes[int(game.team_ids[i, j])] = votes.get(int(game.team_ids[i, j]), 0) + 1
+    return max(votes, key=votes.get) if votes else None
+
+
+def after_timeout_possessions(
+    game: Game,
+    pbp: pd.DataFrame,
+    lead_in: float = 3.0,
+    max_seconds: float = 10.0,
+    only_team: str | None = None,
+) -> list[Possession]:
+    out: list[Possession] = []
+    used_starts: set[int] = set()   # back-to-back timeouts lead to the same possession
+    to = timeouts(pbp, game.home.team_id, game.visitor.team_id)
+    abbr = {game.home.team_id: game.home.abbr, game.visitor.team_id: game.visitor.abbr}
+
+    for row_idx, row in to.iterrows():
+        period, clock = int(row["PERIOD"]), float(row["clock_s"])
+        in_period = np.where(game.period == period)[0]
+        if len(in_period) == 0:
+            continue
+        gc = game.game_clock[in_period]
+        k = _inbound_index(gc, game.wall_ms[in_period], clock)
+        if k is None:
+            continue
+        start_i = int(in_period[k])
+        if start_i in used_starts:
+            continue
+
+        end = next_possession_end(pbp, row_idx)
+        # Play-by-play clocks are whole seconds (rounded down), so the event happened
+        # somewhere in [clock, clock + 1). Cut half a second after the latest it could be.
+        end_clock = float(end["clock_s"]) - 0.5 if end is not None else -1.0
+        is_shot = end is not None and end["EVENTMSGTYPE"] in (MADE, MISS)
+
+        # Lead-in: the dead-ball seconds while the play is being set up.
+        lead = in_period[:k]
+        lead = lead[game.wall_ms[lead] >= game.wall_ms[start_i] - lead_in * 1000]
+        lead = lead[np.abs(np.diff(game.game_clock[np.append(lead, start_i)])) < 1e-3]  # frozen clock only
+        # Live part: until the play-by-play says the possession ended, the clock stops
+        # (made basket / foul / out of bounds), or max_seconds pass.
+        live = [start_i]
+        still = 0
+        for j in range(k + 1, len(in_period)):
+            i = in_period[j]
+            if gc[j] < end_clock or game.wall_ms[i] - game.wall_ms[start_i] > max_seconds * 1000:
+                break
+            still = still + 1 if abs(gc[j] - gc[j - 1]) < 1e-3 else 0
+            if still >= STOPPED_MOMENTS:
+                live = live[:-STOPPED_MOMENTS + 1]
+                break
+            live.append(i)
+        live = np.array(live, dtype=lead.dtype)
+        if is_shot:
+            # Stop just after the release: first time the ball goes up above ~9 ft
+            # within ~3 s before the play-by-play shot time (it logs when the shot lands).
+            near_shot = game.game_clock[live] <= float(end["clock_s"]) + 3.0
+            up = np.where(near_shot & (game.ball[live, 2] > 9.0))[0]
+            if len(up):
+                live = live[: up[0] + 13]  # + ~0.5 s
+        sel = np.concatenate([lead, live])
+        if len(live) < 25:  # < 1 s of live ball
+            continue
+
+        # Who has the ball: trust play-by-play (shooter / player who turned it over).
+        off_id = None
+        if end is not None and end["PLAYER1_TEAM_ID"] in abbr:
+            off_id = int(end["PLAYER1_TEAM_ID"])
+        if off_id is None:
+            off_id = _ball_handler_team(game, sel)
+        if off_id is None:
+            continue
+        def_id = game.visitor.team_id if off_id == game.home.team_id else game.home.team_id
+        if only_team and abbr[off_id] != only_team:
+            continue
+
+        first = sel[np.argmax(~np.isnan(game.xy[sel, :, 0]).sum(axis=1) == 10)]
+        off_ids = game.player_ids[first][game.team_ids[first] == off_id][:5]
+        def_ids = game.player_ids[first][game.team_ids[first] == def_id][:5]
+        if len(off_ids) < 5 or len(def_ids) < 5:
+            continue
+
+        off_xy = np.stack([_track(game, sel, p) for p in off_ids], axis=1)
+        def_xy = np.stack([_track(game, sel, p) for p in def_ids], axis=1)
+        ball_xy = game.ball[sel, :2].copy()
+
+        # Attack direction: where the ball spends the back half of the clip.
+        tail = ball_xy[len(ball_xy) // 2:, 0]
+        attacking_right = np.nanmean(tail) > COURT_LENGTH / 2 if np.any(~np.isnan(tail)) else True
+        if not attacking_right:
+            for arr in (off_xy, def_xy, ball_xy):
+                arr[..., 0] = COURT_LENGTH - arr[..., 0]
+                arr[..., 1] = COURT_WIDTH - arr[..., 1]
+
+        home_margin = int(row["home_margin"])
+        late_close = period >= 4 and clock <= LATE_CLOSE_SECONDS and abs(home_margin) <= LATE_CLOSE_MARGIN
+
+        used_starts.add(start_i)
+        out.append(Possession(
+            game_id=game.game_id, date=game.date, period=period, clock_s=clock,
+            offense_id=off_id, offense=abbr[off_id], defense=abbr[def_id],
+            caller=abbr.get(int(row["caller_team_id"]), ""), late_close=late_close,
+            outcome=end["desc"] if end is not None else "",
+            t=(game.wall_ms[sel] - game.wall_ms[sel][0]) / 1000.0,
+            off_ids=off_ids, off_xy=off_xy, def_xy=def_xy, ball_xy=ball_xy,
+            inbound_i=int(np.searchsorted(sel, start_i)),
+        ))
+    return out
