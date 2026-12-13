@@ -52,6 +52,7 @@ class Possession:
     points: int = 0
     three: bool = False
     names: dict | None = None   # player_id -> name for everyone on the floor
+    source: str = "sportvu"     # "sportvu" tracking data or "video" (broadcast tracking)
 
     @property
     def inbound_t(self) -> float:

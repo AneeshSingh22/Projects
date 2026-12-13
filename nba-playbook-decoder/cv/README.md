@@ -1,37 +1,85 @@
-# Phase 2: broadcast video → court coordinates (plan)
+# Phase 2: broadcast video → court coordinates
 
-Goal: produce the same thing SportVU gives us in Phase 1 (10 players + ball,
-in feet, ~25 fps) from a broadcast clip. Then the Phase 1 code runs on it unchanged.
+Turns NBA broadcast footage into the same data SportVU gave us (players in feet on the
+court, ~25 fps), draws it on top of the video, and feeds it to the Phase 1 playbook code.
+Works on a recorded clip (`run_video.py`) or live on whatever you're watching (`live.py`).
 
-## Pipeline
+![Tracking overlay](../docs/video_tracking_overlay.jpg)
 
-| Step | What | Starting point |
-|---|---|---|
-| 1. Shot filter | Keep only the main wide "game camera" shots; drop close-ups, replays, crowd | Shot-boundary detection (frame histogram diff) + a tiny classifier on court-line pixels |
-| 2. Detect | Players, refs, ball per frame | YOLO (Ultralytics) fine-tuned on a Roboflow basketball dataset |
-| 3. Court keypoints | Find lane corners, baseline, 3-pt arc, half-court line | YOLO-pose / keypoint model trained on ~300 hand-labeled frames |
-| 4. Homography | Pixel → court feet every frame (camera pans & zooms) | `cv2.findHomography` on the keypoints, smoothed over time |
-| 5. Track | Keep the same ID on a player across frames | ByteTrack / BoT-SORT (via `supervision`) |
-| 6. Team + identity | Which team; which player | Jersey color clustering (k-means on torso crops) → jersey number OCR → roster from the box score |
-| 7. Export | Same arrays as `playbook.sportvu.Game` | Write a loader so `after_timeout_possessions` just works |
+## Setup (Windows, in the repo's `.venv`)
 
-## Hard parts to expect
+```powershell
+pip install ultralytics lap mss
+# Optional but ~5-10x faster: a CUDA build of PyTorch for the laptop GPU (e.g. MX450)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+python -c "import torch; print(torch.cuda.is_available())"   # True = GPU in use
+```
 
-- The camera only shows part of the court. Off-screen players are missing → interpolate, or accept 3–4 visible players for the first version.
-- Replays and cuts break tracks. Detect cuts and restart tracking.
-- Bunched players (screens!) cause ID swaps right when the play matters.
-- Jersey numbers are rarely readable. Team color + court role is often enough to start.
+The YOLO weights (`yolo11n.pt`, `yolo11m.pt`) download automatically the first time.
 
-## Milestones
+## Run it on a clip
 
-1. Homography on a single still frame (click 4 court points by hand) → draw players on a 2D court.
-2. Automatic keypoints + homography on a 10-second clip.
-3. Detection + tracking on that clip → animated 2D court.
-4. Run the after-timeout detector on a full game's video with play-by-play timestamps.
-5. Check against Phase 1 diagrams for plays where both exist (2015-16 games).
+Record 10–40 s of the main game camera (Win + Alt + R), put it in `clips\` (git-ignored).
+
+```powershell
+# 1. Calibrate one frame: click 4+ court landmarks (lane corners + a baseline corner work best)
+python cv/calibrate.py --video clips/play.mp4 --time 0 --out clips/play_calib.json
+
+# 2. Track it
+python cv/run_video.py --video clips/play.mp4 --calib clips/play_calib.json --teams NO:red BKN:black
+```
+
+`out/video/<clip>/` then has:
+- `tracked.mp4`: the broadcast with player tags (team, number, speed, court position),
+  the court lines projected onto the floor, and a live 2D court in the corner
+- `tracks.csv`: every detection with its court position in feet
+- `playbook.html`: the clip as a replay in the playbook viewer, with detected actions
+
+## Run it live while you watch
+
+```powershell
+python cv/live.py --teams BKN:black NO:red
+```
+
+Drag a box around the game video in the screenshot, click the court landmarks, mark the
+scoreboard to ignore. The tracking window follows the game. **C** recalibrates, **R**
+records, **SPACE** pauses, **Q** quits. Keep the tracking window on the other half of the
+screen or a second monitor so it doesn't film itself.
+
+## How it works
+
+| File | Step |
+|---|---|
+| `court.py` | Court geometry in feet, drawing the court on the video and the 2D minimap |
+| `calibrate.py` | Click landmarks → homography (pixels → feet), then snap it onto the painted lines |
+| `camera.py` | Keeps the calibration locked while the camera pans: floor feature matching (ORB) predicts the motion, then the projected court lines are snapped onto the real ones every frame. Detects camera cuts and re-locks by itself when the main camera comes back |
+| `pipeline.py` | YOLO (people + ball) + ByteTrack IDs, feet → court, drops bench/fans, team by jersey colour, referees by their long trousers |
+| `render.py` | The overlay: player tags with stable 1–5 numbers per team, speed, court lines, minimap with trails, status panel |
+| `export.py` | Stitches tracker IDs into 5 players per team, resamples to 25 fps, builds a `Possession` so `playbook/` runs on video |
+| `run_video.py` / `live.py` | Clip runner / screen-capture runner |
+
+## First test: Pelicans at Nets, Dec 10 2026 (13 s highlight clip)
+
+- **Court lock:** held through the camera pan for the whole first play (10 s), lost at the
+  highlight edit's cut, and **re-locked by itself** when the main camera came back.
+  The clip's third segment is a different camera angle, so tracking pauses there.
+- **Players:** Pelicans (red) are found almost every frame. Nets (black) are missed more
+  often (dark jerseys against dark crowd, overlapping players), so their 2D paths have gaps.
+- **Ball:** the stock COCO model finds it in about 30% of frames.
+- **Actions from video:** works end to end, but with gaps in the paths it only picks up a
+  few cuts and screens so far.
+
+## What's next
+
+1. **Ball + player model trained on basketball.** E-BARD has open YOLOv8 weights for ball,
+   hoop, player and referee (huggingface.co/GabrieleGiudici/E-BARD-detection-models,
+   CC-BY-4.0). Download `BODD_yolov8n_0001.pt` and pass `--model` to try it (untested here).
+2. **Jersey numbers** (OCR on the torso crop) → real player names from the box score.
+3. **Automatic calibration:** a court-keypoint model so no clicking is needed.
+4. **Possession logic from video:** who has the ball, shot detection, and matching the clip
+   to play-by-play (game clock from the scoreboard).
 
 ## Footage
 
-Use clips you have the right to use for personal research (e.g. your own recordings),
-keep them out of the repo (`*.mp4` is git-ignored), and only publish derived coordinates
-or diagrams.
+Use clips you're allowed to watch, for personal research. Keep them out of the repo
+(`*.mp4` is git-ignored) and only share derived coordinates or diagrams.

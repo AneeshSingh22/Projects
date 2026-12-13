@@ -18,6 +18,7 @@ Thresholds are first guesses; tune them by watching the replays in playbook.html
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -81,6 +82,8 @@ def ball_handler(pos: Possession) -> np.ndarray:
 
 
 def inbound_type(pos: Possession) -> str:
+    if pos.source == "video":
+        return "half court"
     if not pos.frontcourt:
         return "backcourt"
     # Where was the ball just before / at the inbound? (held out of bounds by the inbounder)
@@ -99,7 +102,9 @@ def formation(pos: Possession, holder: np.ndarray) -> str:
     """Look at the alignment for the first second of the set."""
     a = pos.set_i
     win = slice(a, min(a + FPS, len(pos.t)))
-    xy = np.nanmean(pos.off_xy[win], axis=0)  # (5, 2) average spot
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        xy = np.nanmean(pos.off_xy[win], axis=0)  # (5, 2) average spot
     if np.isnan(xy).any():
         return ""
     h = holder[win]
@@ -146,7 +151,7 @@ def detect_actions(pos: Possession) -> tuple[list[Action], np.ndarray]:
                 continue
             d = np.linalg.norm(xy[:, S] - xy[:, U], axis=-1)
             # a defender caught between them = the one being screened
-            sandwich = np.nanmin(np.where(np.isnan(dd[:, S]), 99, np.maximum(dd[:, S], dd[:, U])), axis=1)
+            sandwich = np.min(np.where(np.isnan(dd[:, S]) | np.isnan(dd[:, U]), 99, np.maximum(dd[:, S], dd[:, U])), axis=1)
             hit = (d < SCREEN_DIST) & (spd[:, S] < SCREENER_MAX_SPEED) & (spd[:, U] > USER_MIN_SPEED) \
                 & (spd[:, U] > spd[:, S]) & (near_def[:, S] < 5) & (sandwich < 6) \
                 & (xy[:, S, 0] > 58) & (holder != S)
@@ -219,7 +224,7 @@ def shot_style(pos: Possession, holder: np.ndarray) -> str:
 
 
 INBOUND_LABEL = {"SLOB": "Sideline OB", "BLOB": "Baseline OB", "frontcourt": "Frontcourt inbound",
-                 "backcourt": "Brought up"}
+                 "backcourt": "Brought up", "half court": "Half court"}
 FAMILY_ACTION = {"ball screen": "pick-and-roll", "pick-and-roll": "pick-and-roll", "pick-and-pop": "pick-and-pop",
                  "down screen": "down screen", "back screen": "back screen", "flare screen": "flare screen",
                  "stagger screen": "stagger screen", "handoff": "handoff", "drive": "drive / isolation"}
@@ -256,5 +261,5 @@ def describe(pos: Possession) -> dict:
         inbound=inbound_type(pos), formation=form, actions=acts, holder=holder,
         family=play_family(inbound_type(pos), form, acts),
         names=names, finish=finish, style=style,
-        summary=" → ".join(parts + [finish + (f" ({style})" if style else "")]),
+        summary=" → ".join(parts + ([finish + (f" ({style})" if style else "")] if finish else [])),
     )

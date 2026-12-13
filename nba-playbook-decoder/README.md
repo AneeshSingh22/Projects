@@ -26,9 +26,16 @@ current action is ringed and named, the ball flight is traced after the release,
                      [Phase 1: play recognition] ──► after-timeout clips ──► diagrams ──► clusters = playbook
 ```
 
-**Phase 1 works now** on real NBA tracking data, so the play-recognition side can be built
-and checked without fighting video problems. **Phase 2** (YOLO + court homography + tracking)
-replaces the tracking data with coordinates pulled from broadcast footage. See [`cv/README.md`](cv/README.md).
+**Phase 1 works** on real NBA tracking data (2015-16, the last public season).
+**Phase 2 works end to end on a first clip**: YOLO + court calibration + tracking turn
+broadcast video into court coordinates, drawn live on the video, and the Phase 1 code runs
+on them. It runs on a recorded clip or live on your screen while you watch.
+See [`cv/README.md`](cv/README.md).
+
+![Broadcast tracking](docs/video_tracking_overlay.jpg)
+
+*Pelicans at Nets, Dec 10 2026: players tagged by team with speed and court position, the
+court lines locked onto the floor as the camera pans, and a live 2D court in the corner.*
 
 ## Quick start (Phase 1)
 
@@ -111,11 +118,16 @@ the shot, and does it work?* That's what `playbook.html` answers.
 - [ ] Group on the action sequence, not just the first action
 - [ ] Hand-label 50–100 plays with set names → train a classifier
 
-**Phase 2: broadcast video → coordinates** (plan in [`cv/README.md`](cv/README.md))
-- [ ] Court keypoints + homography on one frame
-- [ ] YOLO player/ball detection + ByteTrack on a short clip
-- [ ] Team colors, jersey numbers → roster
-- [ ] Feed video-derived coordinates into Phase 1
+**Phase 2: broadcast video → coordinates** ([`cv/README.md`](cv/README.md))
+- [x] Click-to-calibrate homography, snapped onto the painted lines
+- [x] Court lock that follows camera pans, detects cuts and re-locks after replays
+- [x] YOLO detection + ByteTrack, team by jersey colour, referees filtered
+- [x] Overlay video with live 2D court; export into the Phase 1 format and replay page
+- [x] Live mode from screen capture (`cv/live.py`)
+- [ ] Basketball-trained ball/player model (ball is found in ~30% of frames now)
+- [ ] Jersey numbers → real player names
+- [ ] Automatic calibration (court keypoint model)
+- [ ] Possession, shot and play-by-play matching from video
 
 ## Data sources
 

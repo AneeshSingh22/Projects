@@ -35,7 +35,7 @@ def play_record(i: int, pos: Possession, desc: dict, group: int) -> dict:
         t=_r(pos.t[s]), off=_r(pos.off_xy[s]), dfn=_r(pos.def_xy[s]), ball=_r(pos.ball_xy[s]),
         bz=_r(pos.ball_z[s]), t_inbound=round(pos.inbound_t, 2), t_set=round(pos.set_t, 2),
         actions=[dict(t=round(float(a.t), 2), kind=a.kind, a=a.a, b=a.b, text=a.text(short))
-                 for a in desc["actions"]] + [_finish_event(pos, desc)],
+                 for a in desc["actions"]] + ([_finish_event(pos, desc)] if desc["finish"] else []),
         t_end=round(float(pos.t[max(pos.end_i - 1, 0)]), 2),
         t_shot=round(float(pos.t[pos.shot_i]), 2) if pos.shot_i >= 0 else None,
         finisher_k=int(np.where(pos.off_ids == pos.finisher_id)[0][0]) if pos.finisher_id in pos.off_ids else -1,
@@ -84,10 +84,12 @@ def summary_stats(plays: list[dict]) -> dict:
     )
 
 
-def write_html(path: Path, team: str, plays: list[dict], n_games: int, season: str = "2015-16") -> None:
-    data = dict(team=team, season=season, games=n_games, plays=plays, stats=summary_stats(plays))
+def write_html(path: Path, team: str, plays: list[dict], n_games: int, season: str = "2015-16",
+               title: str | None = None) -> None:
+    title = title or f"{team} after-timeout playbook"
+    data = dict(team=team, season=season, games=n_games, plays=plays, stats=summary_stats(plays), title=title)
     html = TEMPLATE.replace("__DATA__", json.dumps(data, separators=(",", ":"), ensure_ascii=False))
-    html = html.replace("__TITLE__", f"{team} after-timeout playbook")
+    html = html.replace("__TITLE__", title)
     Path(path).write_text(html, encoding="utf-8")
 
 
@@ -165,8 +167,9 @@ const KIND_LABEL = {made:"made",miss:"miss",turnover:"turnover","free throws":"f
 const $ = s => document.querySelector(s);
 const fmtClock = s => `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,"0")}`;
 
-$("#title").textContent = `${D.team} after-timeout playbook`;
-$("#sub").textContent = `${D.season} season · ${D.games} games of tracking data · ${D.plays.length} possessions right after a timeout`;
+$("#title").textContent = D.title;
+$("#sub").textContent = D.season.startsWith("Video") ? `${D.season} · tracked from broadcast video`
+  : `${D.season} season · ${D.games} games of tracking data · ${D.plays.length} possessions right after a timeout`;
 
 const S = D.stats;
 $("#kpis").innerHTML = [
@@ -176,7 +179,7 @@ $("#kpis").innerHTML = [
 $("#fin").innerHTML = "<tr><th>Player</th><th class=n>Plays</th><th class=n>Pts</th><th class=n>Pts/play</th></tr>" +
   S.finishers.map(([n,c,p]) => `<tr><td>${n}</td><td class=n>${c}</td><td class=n>${p}</td><td class=n>${(p/c).toFixed(2)}</td></tr>`).join("");
 $("#inb").innerHTML = "<tr><th>Start</th><th class=n>Plays</th><th class=n>Pts/play</th></tr>" +
-  S.inbound.map(([k,c,p]) => `<tr><td>${{SLOB:"Sideline out of bounds",BLOB:"Baseline out of bounds",backcourt:"Brought up the floor",frontcourt:"Frontcourt inbound"}[k]||k}</td><td class=n>${c}</td><td class=n>${p}</td></tr>`).join("");
+  S.inbound.map(([k,c,p]) => `<tr><td>${{SLOB:"Sideline out of bounds",BLOB:"Baseline out of bounds",backcourt:"Brought up the floor",frontcourt:"Frontcourt inbound","half court":"Half court (video)"}[k]||k}</td><td class=n>${c}</td><td class=n>${p}</td></tr>`).join("");
 $("#act").innerHTML = "<tr><th>Action</th><th class=n>Seen</th><th class=n>% of plays</th></tr>" +
   S.actions.map(([k,c,p]) => `<tr><td>${k}</td><td class=n>${c}</td><td class=n>${p}%</td></tr>`).join("");
 
@@ -260,7 +263,7 @@ function makePlayer(card, p) {
     for (let k=0;k<5;k++) {
       ctx.strokeStyle = COLORS[k]; ctx.lineWidth = 2.5; ctx.globalAlpha = .55; ctx.beginPath();
       let started = false;
-      for (let j=0;j<=i;j++) { const q = p.off[j][k]; if (q[0]===null) continue;
+      for (let j=0;j<=i;j++) { const q = p.off[j][k]; if (q[0]===null) { started = false; continue; }
         if (!started) { ctx.moveTo(sx(q[0]),sy(q[1])); started = true; } else ctx.lineTo(sx(q[0]),sy(q[1])); }
       ctx.stroke();
     }
@@ -340,8 +343,8 @@ function card(p) {
   const res = `<span class="badge ${p.end_type.split(" ")[0]}">${p.points ? "+" + p.points + " " : ""}${KIND_LABEL[p.end_type]||p.end_type}</span>`;
   const el = document.createElement("div"); el.className = "play";
   el.innerHTML = `
-    <div class="top"><span>#${p.id} · ${p.date} vs ${p.opp} · Q${p.period > 4 ? "OT" + (p.period-4) : p.period} ${fmtClock(p.clock)}
-      ${p.caller ? "· " + p.caller + " timeout" : "· TV timeout"}</span>
+    <div class="top"><span>${p.period === 0 ? `${p.outcome} · tracked from video` : `#${p.id} · ${p.date} vs ${p.opp} · Q${p.period > 4 ? "OT" + (p.period-4) : p.period} ${fmtClock(p.clock)}
+      ${p.caller ? "· " + p.caller + " timeout" : "· TV timeout"}`}</span>
       <span>${p.late_close ? '<span class="badge lc">late & close</span> ' : ""}${res}</span></div>
     <canvas></canvas>
     <div class="ctrl"><button class="pp">Play</button><input type="range" min="0" value="0">

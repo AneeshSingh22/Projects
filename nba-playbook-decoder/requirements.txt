@@ -5,8 +5,8 @@ scipy
 matplotlib
 py7zr
 
-# Phase 2 (broadcast video -> tracking), install when you get there
-# ultralytics       # YOLO detection / pose / keypoints
-# supervision       # trackers (ByteTrack), annotators, homography helpers
-# opencv-python
-# nba_api           # play-by-play for current seasons
+# Phase 2 (broadcast video -> tracking)
+ultralytics         # YOLO detection + ByteTrack (pulls in torch and opencv)
+lap                 # needed by the ByteTrack tracker
+mss                 # screen capture for cv/live.py
+# For GPU speed on Windows/NVIDIA, install the CUDA build of torch (see cv/README.md)
