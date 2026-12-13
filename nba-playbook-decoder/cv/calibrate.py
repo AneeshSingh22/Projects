@@ -39,9 +39,12 @@ def homography(court_pts, px_pts) -> np.ndarray:
     return H
 
 
-def snap(frame, H_img_to_court, ignore_rects=()) -> np.ndarray:
-    """Refine a rough calibration by fitting the projected lines to the painted ones."""
-    tr = CourtTracker(H_img_to_court)
+def snap(frame, H_img_to_court, ignore_rects=(), clicked_px=None, max_move_px=None) -> np.ndarray:
+    """Refine a rough calibration by fitting the projected lines to the painted ones.
+    Safety: if snapping would move the clicked landmarks by more than a few pixels it
+    probably latched onto the wrong lines, so the clicked calibration is kept."""
+    w = frame.shape[1]
+    tr = CourtTracker(H_img_to_court, search_px=max(6, int(14 * w / 1920)))
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     mask = tr._floor_mask(gray.shape, tr.Hc, (), ignore_rects)
     Hc = tr.Hc
@@ -50,7 +53,15 @@ def snap(frame, H_img_to_court, ignore_rects=()) -> np.ndarray:
         if H2 is None or not tr._sane(H2):
             break
         Hc = H2
-    return np.linalg.inv(Hc / Hc[2, 2])
+    H_new = np.linalg.inv(Hc / Hc[2, 2])
+    if clicked_px is not None and len(clicked_px):
+        max_move_px = max_move_px or max(4.0, 6.0 * w / 1920)
+        P = np.float64(clicked_px).reshape(-1, 1, 2)
+        court = cv2.perspectiveTransform(P, H_img_to_court)
+        back = cv2.perspectiveTransform(court, np.linalg.inv(H_new)).reshape(-1, 2)
+        if np.mean(np.linalg.norm(back - P.reshape(-1, 2), axis=1)) > max_move_px:
+            return H_img_to_court
+    return H_new
 
 
 def interactive(frame) -> tuple[np.ndarray, list] | None:
@@ -98,7 +109,7 @@ def interactive(frame) -> tuple[np.ndarray, list] | None:
                 cv2.destroyWindow(WIN)
                 return None
         H = homography([c for c, _ in clicks], [p for _, p in clicks])
-        H = snap(frame, H)
+        H = snap(frame, H, clicked_px=[p for _, p in clicks])
         over = cv2.resize(draw_court_overlay(frame, H, (255, 0, 255), 2, 0.9), None, fx=scale, fy=scale)
         cv2.rectangle(over, (0, 0), (over.shape[1], 34), (20, 20, 20), -1)
         cv2.putText(over, "Do the pink lines sit on the court lines?  ENTER = save,  R = redo",
@@ -151,7 +162,8 @@ def main() -> None:
     if args.points:
         rows = [[float(v) for v in r.split(",")] for r in args.points.split(";") if r.strip()]
         ignore = [[int(v) for v in r.split(",")] for r in args.ignore]
-        H = snap(frame, homography([r[:2] for r in rows], [r[2:] for r in rows]), ignore)
+        H = snap(frame, homography([r[:2] for r in rows], [r[2:] for r in rows]), ignore,
+                 clicked_px=[r[2:] for r in rows])
     else:
         got = interactive(frame)
         if got is None:

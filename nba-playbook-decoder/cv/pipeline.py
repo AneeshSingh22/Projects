@@ -112,7 +112,7 @@ class Pipeline:
         from ultralytics import YOLO
 
         self.model = YOLO(self.model_path)
-        self.camera = CourtTracker(self.H_img_to_court)
+        self.camera = None  # created on the first frame (search window scales with frame size)
         self.votes: dict[int, Counter] = defaultdict(Counter)
         self.i = 0
 
@@ -142,6 +142,8 @@ class Pipeline:
             tid = int(boxes.id[k]) if boxes.id is not None else -1
             people.append((tid, xyxy))
 
+        if self.camera is None:
+            self.camera = CourtTracker(self.H_img_to_court, search_px=max(6, int(14 * frame.shape[1] / 1920)))
         st = self.camera.update(frame, player_boxes=[b for _, b in people], ignore_rects=self.ignore_rects)
         H = self.camera.H_img_to_court
         players = []
