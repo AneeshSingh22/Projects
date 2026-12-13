@@ -14,7 +14,7 @@ OFF_COLORS = ["#e4572e", "#29a3a3", "#f3a712", "#6a4c93", "#3d9970"]
 
 
 def draw_half_court(ax, color="#444", lw=1.5):
-    ax.set_xlim(38, 95)
+    ax.set_xlim(44, 95)
     ax.set_ylim(-1, 51)
     ax.set_aspect("equal")
     ax.axis("off")
@@ -36,26 +36,27 @@ def draw_possession(pos: Possession, path=None, names: dict[int, str] | None = N
     ax = fig.add_axes([0.02, 0.07, 0.96, 0.85])
     draw_half_court(ax)
 
+    a = pos.set_i  # the set starts here: frontcourt inbound, or ball crossing half court
+
     # Defense: faint grey paths. Ball: dashed black.
     for k in range(5):
-        ax.plot(pos.def_xy[:, k, 0], pos.def_xy[:, k, 1], color="#bbb", lw=1, alpha=0.7)
-    ax.plot(pos.ball_xy[:, 0], pos.ball_xy[:, 1], "k--", lw=1, alpha=0.6, label="ball")
+        ax.plot(pos.def_xy[a:, k, 0], pos.def_xy[a:, k, 1], color="#bbb", lw=1, alpha=0.7)
+    ax.plot(pos.ball_xy[a:, 0], pos.ball_xy[a:, 1], "k--", lw=1, alpha=0.6, label="ball")
 
     # Offense: coloured paths, start marker = numbered circle, end = arrow head.
     for k in range(5):
-        xy = pos.off_xy[:, k]
+        xy = pos.off_xy[a:, k]
         c = OFF_COLORS[k]
         ax.plot(xy[:, 0], xy[:, 1], color=c, lw=2.2)
         if len(xy) > 5:
             ax.annotate("", xy=xy[-1], xytext=xy[-5], arrowprops=dict(arrowstyle="-|>", color=c, lw=2))
-        # Where each player stood when the ball was inbounded (clock started).
-        s = xy[min(pos.inbound_i, len(xy) - 1)]
+        s = xy[0]
         ax.scatter(*s, s=260, color=c, zorder=5, ec="white", lw=1.5)
         ax.text(*s, str(k + 1), ha="center", va="center", color="white", fontsize=10, weight="bold",
                 zorder=6, clip_on=True)
-        if names:
-            ax.text(s[0], s[1] - 2.6, names.get(int(pos.off_ids[k]), "").split(" ")[-1],
-                    ha="center", fontsize=7, color=c, clip_on=True)
+        nm = (names or pos.names or {}).get(int(pos.off_ids[k]), "")
+        if nm:
+            ax.text(s[0], s[1] - 2.6, nm.split(" ")[-1], ha="center", fontsize=7, color=c, clip_on=True)
 
     fig.suptitle(title or pos.label, fontsize=10, y=0.97)
     if pos.outcome:

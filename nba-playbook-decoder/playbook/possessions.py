@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .pbp import MADE, MISS, next_possession_end, timeouts
+from .pbp import next_possession_end, possession_result, timeouts
 from .sportvu import COURT_LENGTH, COURT_WIDTH, Game
 
 LATE_CLOSE_SECONDS = 120   # last 2 minutes of the 4th quarter or overtime...
@@ -38,7 +38,16 @@ class Possession:
     off_xy: np.ndarray          # (T, 5, 2) offense positions, normalized
     def_xy: np.ndarray          # (T, 5, 2) defense positions, normalized
     ball_xy: np.ndarray         # (T, 2) ball position, normalized
+    ball_z: np.ndarray          # (T,) ball height in feet
     inbound_i: int = 0          # index into t where the game clock starts running
+    set_i: int = 0              # index where the half-court set starts (ball crosses half court)
+    end_type: str = ""          # made / miss / turnover / free throws / fouled / unknown
+    finisher: str = ""          # shooter, player who turned it over, or free-throw shooter
+    finisher_id: int = 0
+    assist: str = ""
+    points: int = 0
+    three: bool = False
+    names: dict | None = None   # player_id -> name for everyone on the floor
 
     @property
     def inbound_t(self) -> float:
@@ -47,8 +56,11 @@ class Possession:
     @property
     def frontcourt(self) -> bool:
         """Ball inbounded in the frontcourt (sideline/baseline out of bounds play)."""
-        x = self.ball_xy[max(self.inbound_i - 5, 0): self.inbound_i + 5, 0]
-        return bool(np.nanmean(x) > 47) if np.any(~np.isnan(x)) else False
+        return self.set_i - self.inbound_i < 5
+
+    @property
+    def set_t(self) -> float:
+        return float(self.t[self.set_i])
 
     @property
     def label(self) -> str:
@@ -119,7 +131,12 @@ def after_timeout_possessions(
     lead_in: float = 3.0,
     max_seconds: float = 10.0,
     only_team: str | None = None,
+    max_backcourt_seconds: float = 12.0,
 ) -> list[Possession]:
+    """`max_seconds` counts from when the set starts in the half court: the inbound
+    for sideline/baseline plays, or the moment the ball crosses half court when it
+    was inbounded in the backcourt (bringing it up can take up to
+    `max_backcourt_seconds` and isn't part of the play)."""
     out: list[Possession] = []
     used_starts: set[int] = set()   # back-to-back timeouts lead to the same possession
     to = timeouts(pbp, game.home.team_id, game.visitor.team_id)
@@ -142,7 +159,8 @@ def after_timeout_possessions(
         # Play-by-play clocks are whole seconds (rounded down), so the event happened
         # somewhere in [clock, clock + 1). Cut half a second after the latest it could be.
         end_clock = float(end["clock_s"]) - 0.5 if end is not None else -1.0
-        is_shot = end is not None and end["EVENTMSGTYPE"] in (MADE, MISS)
+        result = possession_result(pbp, end, (game.home.team_id, game.visitor.team_id))
+        is_shot = result["end_type"] in ("made", "miss")
 
         # Lead-in: the dead-ball seconds while the play is being set up.
         lead = in_period[:k]
@@ -154,7 +172,7 @@ def after_timeout_possessions(
         still = 0
         for j in range(k + 1, len(in_period)):
             i = in_period[j]
-            if gc[j] < end_clock or game.wall_ms[i] - game.wall_ms[start_i] > max_seconds * 1000:
+            if gc[j] < end_clock or game.wall_ms[i] - game.wall_ms[start_i] > (max_seconds + max_backcourt_seconds) * 1000:
                 break
             still = still + 1 if abs(gc[j] - gc[j - 1]) < 1e-3 else 0
             if still >= STOPPED_MOMENTS:
@@ -173,10 +191,8 @@ def after_timeout_possessions(
         if len(live) < 25:  # < 1 s of live ball
             continue
 
-        # Who has the ball: trust play-by-play (shooter / player who turned it over).
-        off_id = None
-        if end is not None and end["PLAYER1_TEAM_ID"] in abbr:
-            off_id = int(end["PLAYER1_TEAM_ID"])
+        # Who has the ball: trust play-by-play (shooter / player who turned it over / fouled team).
+        off_id = result["offense_id"] if result["offense_id"] in abbr else None
         if off_id is None:
             off_id = _ball_handler_team(game, sel)
         if off_id is None:
@@ -194,6 +210,7 @@ def after_timeout_possessions(
         off_xy = np.stack([_track(game, sel, p) for p in off_ids], axis=1)
         def_xy = np.stack([_track(game, sel, p) for p in def_ids], axis=1)
         ball_xy = game.ball[sel, :2].copy()
+        ball_z = game.ball[sel, 2].copy()
 
         # Attack direction: where the ball spends the back half of the clip.
         tail = ball_xy[len(ball_xy) // 2:, 0]
@@ -202,6 +219,19 @@ def after_timeout_possessions(
             for arr in (off_xy, def_xy, ball_xy):
                 arr[..., 0] = COURT_LENGTH - arr[..., 0]
                 arr[..., 1] = COURT_WIDTH - arr[..., 1]
+
+        # Where the set starts: the inbound if it was in the frontcourt, otherwise the
+        # first moment the ball is past half court. Trim everything after max_seconds.
+        inbound_i = int(np.searchsorted(sel, start_i))
+        past_half = np.where((ball_xy[inbound_i:, 0] > COURT_LENGTH / 2 + 1))[0]
+        if len(past_half) == 0:
+            continue
+        set_i = inbound_i + int(past_half[0])
+        if set_i - inbound_i > max_backcourt_seconds * 25:
+            continue
+        t_all = (game.wall_ms[sel] - game.wall_ms[sel][0]) / 1000.0
+        keep = t_all <= t_all[set_i] + max_seconds
+        off_xy, def_xy, ball_xy, ball_z, t_all = off_xy[keep], def_xy[keep], ball_xy[keep], ball_z[keep], t_all[keep]
 
         home_margin = int(row["home_margin"])
         late_close = period >= 4 and clock <= LATE_CLOSE_SECONDS and abs(home_margin) <= LATE_CLOSE_MARGIN
@@ -212,8 +242,10 @@ def after_timeout_possessions(
             offense_id=off_id, offense=abbr[off_id], defense=abbr[def_id],
             caller=abbr.get(int(row["caller_team_id"]), ""), late_close=late_close,
             outcome=end["desc"] if end is not None else "",
-            t=(game.wall_ms[sel] - game.wall_ms[sel][0]) / 1000.0,
-            off_ids=off_ids, off_xy=off_xy, def_xy=def_xy, ball_xy=ball_xy,
-            inbound_i=int(np.searchsorted(sel, start_i)),
+            t=t_all, off_ids=off_ids, off_xy=off_xy, def_xy=def_xy, ball_xy=ball_xy, ball_z=ball_z,
+            inbound_i=inbound_i, set_i=set_i,
+            end_type=result["end_type"], finisher=result["player"], finisher_id=result["player_id"],
+            assist=result["assist"], points=result["points"], three=result["three"],
+            names={pid: game.player_name(int(pid)) for pid in np.concatenate([off_ids, def_ids])},
         ))
     return out

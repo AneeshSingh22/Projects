@@ -19,12 +19,12 @@ from .possessions import Possession
 from .sportvu import COURT_WIDTH
 
 
-def resample(pos: Possession, seconds: float = 6.0, steps: int = 24, before: float = 1.0) -> np.ndarray:
-    """(steps, 6, 2): 5 offensive players + ball from `before` s before the inbound to
+def resample(pos: Possession, seconds: float = 4.0, steps: int = 24, before: float = 1.0) -> np.ndarray:
+    """(steps, 6, 2): 5 offensive players + ball from `before` s before the set starts to
     `seconds` after it. The first few seconds after a timeout are where the drawn-up
     action lives; after that it usually turns into free-flowing basketball."""
     t = pos.t
-    t0 = pos.inbound_t
+    t0 = pos.set_t
     grid = np.linspace(max(t0 - before, 0.0), min(t0 + seconds, t[-1]), steps)
     traj = np.concatenate([pos.off_xy, pos.ball_xy[:, None, :]], axis=1)
     out = np.empty((steps, 6, 2))
@@ -51,16 +51,23 @@ def distance(a: np.ndarray, b: np.ndarray) -> float:
     return min(_dist(a, b), _dist(a, b_mirror))
 
 
-def distance_matrix(trajs: list[np.ndarray]) -> np.ndarray:
+def distance_matrix(trajs: list[np.ndarray], kinds: list[str] | None = None,
+                    kind_penalty: float = 10.0) -> np.ndarray:
+    """Pairwise play distance in feet. `kinds` (e.g. SLOB / BLOB / backcourt) adds a
+    penalty when two plays start differently, so a baseline out-of-bounds set never
+    lands in the same group as a play brought up the floor."""
     n = len(trajs)
     D = np.zeros((n, n))
     for i in range(n):
         for j in range(i + 1, n):
-            D[i, j] = D[j, i] = distance(trajs[i], trajs[j])
+            d = distance(trajs[i], trajs[j])
+            if kinds is not None and kinds[i] != kinds[j]:
+                d += kind_penalty
+            D[i, j] = D[j, i] = d
     return D
 
 
-def cluster(D: np.ndarray, max_feet: float = 12.0) -> np.ndarray:
+def cluster(D: np.ndarray, max_feet: float = 8.0) -> np.ndarray:
     """Cluster labels (1..k). Possessions whose average spacing differs by less than
     ~`max_feet` feet end up together. Tune this by eye with the diagrams."""
     if len(D) < 2:
