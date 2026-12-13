@@ -7,7 +7,7 @@ flipped so the offense always attacks the basket on the right (x = 88.75, y = 25
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -19,6 +19,8 @@ LATE_CLOSE_SECONDS = 120   # last 2 minutes of the 4th quarter or overtime...
 LATE_CLOSE_MARGIN = 5      # ...with the score within 5
 STOPPED_MOMENTS = 25       # clock frozen for 1 s (25 Hz) = dead ball
 MAX_MISSED_START = 4.0     # tracking may start a few seconds after the inbound
+SHOT_TAIL_SECONDS = 2.2    # replay keeps the ball flight after the release
+END_TAIL_SECONDS = 1.0     # ...and a second after a turnover / foul
 
 
 @dataclass
@@ -41,6 +43,8 @@ class Possession:
     ball_z: np.ndarray          # (T,) ball height in feet
     inbound_i: int = 0          # index into t where the game clock starts running
     set_i: int = 0              # index where the half-court set starts (ball crosses half court)
+    end_i: int = 0              # analysis window is [:end_i]; frames after are the replay tail
+    shot_i: int = -1            # index of the shot release (-1 when no shot)
     end_type: str = ""          # made / miss / turnover / free throws / fouled / unknown
     finisher: str = ""          # shooter, player who turned it over, or free-throw shooter
     finisher_id: int = 0
@@ -57,6 +61,12 @@ class Possession:
     def frontcourt(self) -> bool:
         """Ball inbounded in the frontcourt (sideline/baseline out of bounds play)."""
         return self.set_i - self.inbound_i < 5
+
+    def analysis(self) -> "Possession":
+        """The play itself, without the replay tail (ball flight, rebound...)."""
+        e = self.end_i or len(self.t)
+        return replace(self, t=self.t[:e], off_xy=self.off_xy[:e], def_xy=self.def_xy[:e],
+                       ball_xy=self.ball_xy[:e], ball_z=self.ball_z[:e], end_i=e)
 
     @property
     def set_t(self) -> float:
@@ -129,11 +139,12 @@ def after_timeout_possessions(
     game: Game,
     pbp: pd.DataFrame,
     lead_in: float = 3.0,
-    max_seconds: float = 10.0,
+    max_seconds: float = 20.0,
     only_team: str | None = None,
     max_backcourt_seconds: float = 12.0,
 ) -> list[Possession]:
-    """`max_seconds` counts from when the set starts in the half court: the inbound
+    """The clip runs until the possession ends (shot release, turnover, foul), at most
+    `max_seconds` after the set starts in the half court: the inbound
     for sideline/baseline plays, or the moment the ball crosses half court when it
     was inbounded in the backcourt (bringing it up can take up to
     `max_backcourt_seconds` and isn't part of the play)."""
@@ -180,15 +191,30 @@ def after_timeout_possessions(
                 break
             live.append(i)
         live = np.array(live, dtype=lead.dtype)
+        release = -1
         if is_shot:
-            # Stop just after the release: first time the ball goes up above ~9 ft
+            # The play ends at the release: first time the ball goes up above ~9 ft
             # within ~3 s before the play-by-play shot time (it logs when the shot lands).
             near_shot = game.game_clock[live] <= float(end["clock_s"]) + 3.0
             up = np.where(near_shot & (game.ball[live, 2] > 9.0))[0]
             if len(up):
-                live = live[: up[0] + 13]  # + ~0.5 s
+                release = int(up[0])
+                live = live[: release + 13]  # + ~0.5 s
+        # Tail: keep the ball flight / what happens next for the replay (not for analysis).
+        tail_s = SHOT_TAIL_SECONDS if release >= 0 else END_TAIL_SECONDS
+        ref = live[release] if release >= 0 else live[-1]
+        tail = []
+        prev = live[-1]
+        for j in range(int(np.searchsorted(in_period, live[-1])) + 1, len(in_period)):
+            i = in_period[j]
+            if game.wall_ms[i] - game.wall_ms[prev] > 200 or game.wall_ms[i] - game.wall_ms[ref] > tail_s * 1000:
+                break
+            tail.append(i)
+            prev = i
+        n_lead, n_live = len(lead), len(live)
+        live = np.concatenate([live, np.array(tail, dtype=lead.dtype)])
         sel = np.concatenate([lead, live])
-        if len(live) < 25:  # < 1 s of live ball
+        if n_live < 25:  # < 1 s of live ball
             continue
 
         # Who has the ball: trust play-by-play (shooter / player who turned it over / fouled team).
@@ -230,7 +256,13 @@ def after_timeout_possessions(
         if set_i - inbound_i > max_backcourt_seconds * 25:
             continue
         t_all = (game.wall_ms[sel] - game.wall_ms[sel][0]) / 1000.0
-        keep = t_all <= t_all[set_i] + max_seconds
+        end_i = n_lead + n_live   # analysis window ends here; the rest is replay tail
+        if end_i <= set_i + 10:
+            continue
+        play_end_t = min(t_all[end_i - 1], t_all[set_i] + max_seconds)
+        end_i = int(np.sum(t_all <= play_end_t))
+        keep = t_all <= play_end_t + tail_s
+        shot_i = n_lead + release if release >= 0 and n_lead + release < end_i else -1
         off_xy, def_xy, ball_xy, ball_z, t_all = off_xy[keep], def_xy[keep], ball_xy[keep], ball_z[keep], t_all[keep]
 
         home_margin = int(row["home_margin"])
@@ -243,7 +275,7 @@ def after_timeout_possessions(
             caller=abbr.get(int(row["caller_team_id"]), ""), late_close=late_close,
             outcome=end["desc"] if end is not None else "",
             t=t_all, off_ids=off_ids, off_xy=off_xy, def_xy=def_xy, ball_xy=ball_xy, ball_z=ball_z,
-            inbound_i=inbound_i, set_i=set_i,
+            inbound_i=inbound_i, set_i=set_i, end_i=end_i, shot_i=shot_i,
             end_type=result["end_type"], finisher=result["player"], finisher_id=result["player_id"],
             assist=result["assist"], points=result["points"], three=result["three"],
             names={pid: game.player_name(int(pid)) for pid in np.concatenate([off_ids, def_ids])},

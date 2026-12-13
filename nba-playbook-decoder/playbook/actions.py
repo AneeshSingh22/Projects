@@ -234,6 +234,7 @@ def play_family(inbound: str, form: str, acts: list[Action]) -> str:
 
 def describe(pos: Possession) -> dict:
     """Everything the viewer and the scouting report need about one possession."""
+    pos = pos.analysis()
     acts, holder = detect_actions(pos)
     names = [(pos.names or {}).get(int(p), str(p)) for p in pos.off_ids]
     short = [n.split(" ")[-1] for n in names]

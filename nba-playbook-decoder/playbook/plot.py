@@ -7,6 +7,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Arc, Circle, Rectangle
 
+from dataclasses import replace
+
+import numpy as np
+
 from .possessions import Possession
 
 BASKET_X, BASKET_Y = 88.75, 25.0
@@ -31,7 +35,14 @@ def draw_half_court(ax, color="#444", lw=1.5):
     ax.add_patch(Arc((47, 25), 12, 12, theta1=270, theta2=90, ec=color, lw=lw))  # center circle
 
 
+DIAGRAM_SECONDS = 10.0  # static diagrams show the first 10 s of the set (the drawn-up part)
+
+
 def draw_possession(pos: Possession, path=None, names: dict[int, str] | None = None, title: str | None = None):
+    pos = pos.analysis()
+    e = int(np.sum(pos.t <= pos.set_t + DIAGRAM_SECONDS))
+    pos = replace(pos, t=pos.t[:e], off_xy=pos.off_xy[:e], def_xy=pos.def_xy[:e], ball_xy=pos.ball_xy[:e],
+                  ball_z=pos.ball_z[:e], end_i=e)
     fig = plt.figure(figsize=(6.6, 6.6))
     ax = fig.add_axes([0.02, 0.07, 0.96, 0.85])
     draw_half_court(ax)

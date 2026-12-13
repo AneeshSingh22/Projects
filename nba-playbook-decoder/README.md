@@ -12,8 +12,9 @@ them, points per play, how each play started and which actions came first.*
 
 ![Animated replays](docs/animated_replays.png)
 
-*Every play has an animated replay: players move on the court, the current action is ringed
-and named, and the list underneath highlights it as it happens.*
+*Every play has an animated replay that runs through the shot: players move on the court, the
+current action is ringed and named, the ball flight is traced after the release, and the result
+(made / missed / turnover / fouled) pops up when the ball gets to the rim.*
 
 ## The idea in two halves
 

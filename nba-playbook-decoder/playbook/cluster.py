@@ -23,6 +23,7 @@ def resample(pos: Possession, seconds: float = 4.0, steps: int = 24, before: flo
     """(steps, 6, 2): 5 offensive players + ball from `before` s before the set starts to
     `seconds` after it. The first few seconds after a timeout are where the drawn-up
     action lives; after that it usually turns into free-flowing basketball."""
+    pos = pos.analysis()
     t = pos.t
     t0 = pos.set_t
     grid = np.linspace(max(t0 - before, 0.0), min(t0 + seconds, t[-1]), steps)

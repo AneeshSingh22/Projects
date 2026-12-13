@@ -14,6 +14,8 @@ import numpy as np
 from .possessions import Possession
 
 STEP = 2  # keep every 2nd frame (12.5 fps) to keep the file small
+ACTION_KINDS = {"handoff", "pick-and-roll", "pick-and-pop", "ball screen", "down screen", "back screen",
+                "flare screen", "stagger screen", "cut", "drive"}
 
 
 def _r(a) -> list:
@@ -33,8 +35,20 @@ def play_record(i: int, pos: Possession, desc: dict, group: int) -> dict:
         t=_r(pos.t[s]), off=_r(pos.off_xy[s]), dfn=_r(pos.def_xy[s]), ball=_r(pos.ball_xy[s]),
         bz=_r(pos.ball_z[s]), t_inbound=round(pos.inbound_t, 2), t_set=round(pos.set_t, 2),
         actions=[dict(t=round(float(a.t), 2), kind=a.kind, a=a.a, b=a.b, text=a.text(short))
-                 for a in desc["actions"]],
+                 for a in desc["actions"]] + [_finish_event(pos, desc)],
+        t_end=round(float(pos.t[max(pos.end_i - 1, 0)]), 2),
+        t_shot=round(float(pos.t[pos.shot_i]), 2) if pos.shot_i >= 0 else None,
+        finisher_k=int(np.where(pos.off_ids == pos.finisher_id)[0][0]) if pos.finisher_id in pos.off_ids else -1,
     )
+
+
+def _finish_event(pos: Possession, desc: dict) -> dict:
+    """The end of the play as one more entry in the action list (the shot, turnover or foul)."""
+    k = int(np.where(pos.off_ids == pos.finisher_id)[0][0]) if pos.finisher_id in pos.off_ids else -1
+    t = pos.t[pos.shot_i] if pos.shot_i >= 0 else pos.t[max(pos.end_i - 1, 0)]
+    kind = "shot" if pos.end_type in ("made", "miss") else pos.end_type
+    text = desc["finish"] + (f" ({desc['style']})" if desc["style"] else "")
+    return dict(t=round(float(t), 2), kind=kind, a=k, b=-1, text=text)
 
 
 def summary_stats(plays: list[dict]) -> dict:
@@ -55,7 +69,7 @@ def summary_stats(plays: list[dict]) -> dict:
     for k, ps in sorted(fam.items(), key=lambda kv: -len(kv[1])):
         top = Counter(p["finisher"] for p in ps if p["finisher"]).most_common(1)
         families.append([k, len(ps), round(sum(p["points"] for p in ps) / len(ps), 2), top[0][0] if top else ""])
-    kinds = Counter(a["kind"] for p in plays for a in p["actions"] if a["kind"] not in ("pass", "inbound pass"))
+    kinds = Counter(a["kind"] for p in plays for a in p["actions"] if a["kind"] in ACTION_KINDS)
     return dict(
         n=n, ppp=round(sum(p["points"] for p in plays) / n, 2) if n else 0,
         fg=round(100 * len(made) / len(shots)) if shots else 0,
@@ -225,6 +239,17 @@ function makePlayer(card, p) {
   const slider = card.querySelector("input"), btn = card.querySelector("button.pp"), speedSel = card.querySelector("select");
   const lis = [...card.querySelectorAll(".acts li")];
   const N = p.t.length; let f = 0, playing = false, last = 0, acc = 0;
+  // When to show the result: when the ball gets to the rim (shots) or at the end of the play.
+  let tResult = p.t_end;
+  if (p.t_shot !== null) {
+    let best = 1e9; tResult = p.t[N - 1];
+    for (let j = 0; j < N; j++) { if (p.t[j] < p.t_shot) continue; const q = p.ball[j]; if (q[0]===null) continue;
+      const d = Math.hypot(q[0] - 88.75, q[1] - 25); if (d < best) { best = d; tResult = p.t[j]; } }
+  }
+  const resultAt = now => now >= tResult ? tResult : null;
+  const who = p.finisher ? p.finisher.split(" ").pop() : "";
+  const resultText = () => ({made: `✓ ${p.three ? "3" : "2"} pts · ${who}`, miss: `✗ Missed ${p.three ? "3" : "2"} · ${who}`,
+    turnover: `Turnover · ${who}`, "free throws": `Fouled · ${who} ${p.points}/FT`, fouled: "Fouled"}[p.end_type] || p.end_type);
   slider.max = N - 1;
 
   function frame(i) {
@@ -257,17 +282,39 @@ function makePlayer(card, p) {
       ctx.fillStyle = COLORS[k]; ctx.beginPath(); ctx.arc(sx(q[0]),sy(q[1]),10,0,2*Math.PI); ctx.fill();
       ctx.fillStyle = "#fff"; ctx.fillText(k+1, sx(q[0]), sy(q[1])+.5);
       ctx.fillStyle = "#2b2b2b"; ctx.font = "11px system-ui"; ctx.fillText(p.names[k], sx(q[0]), sy(q[1])+19); ctx.font = "600 12px system-ui"; }
+    // shot: ball flight trail from the release, rim flash and result banner
+    if (p.t_shot !== null && now >= p.t_shot) {
+      const s0 = p.t.findIndex(t => t >= p.t_shot);
+      ctx.strokeStyle = "#d35400"; ctx.lineWidth = 2; ctx.setLineDash([5,4]); ctx.beginPath();
+      let st = false;
+      for (let j=s0;j<=i;j++) { const q = p.ball[j]; if (q[0]===null) continue;
+        if (!st) { ctx.moveTo(sx(q[0]),sy(q[1])); st = true; } else ctx.lineTo(sx(q[0]),sy(q[1])); }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    const res = resultAt(now);
+    if (res && p.end_type === "made") {
+      const age = now - res; ctx.strokeStyle = `rgba(31,138,76,${Math.max(0, 1 - age)})`; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(sx(88.75), sy(25), 10 + age * 30, 0, 2*Math.PI); ctx.stroke();
+    }
     // ball (bigger when higher)
     const b = p.ball[i]; if (b[0]!==null) {
       const z = p.bz[i] || 0; ctx.fillStyle = "#d35400"; ctx.strokeStyle = "#5a2500";
       ctx.beginPath(); ctx.arc(sx(b[0]),sy(b[1]),4 + Math.min(z,15)*0.35,0,2*Math.PI); ctx.fill(); ctx.stroke(); }
     // clock / phase
-    const phase = now < p.t_inbound ? "setting up" : (now < p.t_set ? "bringing it up" : "play");
+    const phase = now < p.t_inbound ? "setting up" : (now < p.t_set ? "bringing it up"
+      : (p.t_shot !== null && now >= p.t_shot ? "shot" : (now > p.t_end ? "after the play" : "play")));
     ctx.fillStyle = "rgba(255,255,255,.85)"; ctx.fillRect(8,8,230,24);
     ctx.fillStyle = "#222"; ctx.textAlign = "left"; ctx.font = "12px system-ui";
     ctx.fillText(`${(now - p.t_inbound >= 0 ? "+" : "") + (now - p.t_inbound).toFixed(1)}s from inbound · ${phase}`, 14, 20);
-    if (act) { ctx.fillStyle = "rgba(17,17,17,.85)"; const w = ctx.measureText(act.text).width + 20;
+    if (act && !res) { ctx.fillStyle = "rgba(17,17,17,.85)"; const w = ctx.measureText(act.text).width + 20;
       ctx.fillRect(W - w - 8, 8, w, 24); ctx.fillStyle = "#fff"; ctx.fillText(act.text, W - w + 2, 20); }
+    if (res) {
+      const good = p.points > 0, txt = resultText();
+      ctx.font = "700 20px system-ui"; const w = ctx.measureText(txt).width + 36;
+      ctx.fillStyle = good ? "rgba(31,138,76,.92)" : "rgba(192,57,43,.92)";
+      ctx.fillRect((W - w) / 2, H - 52, w, 38); ctx.fillStyle = "#fff"; ctx.textAlign = "center";
+      ctx.fillText(txt, W / 2, H - 32); ctx.textAlign = "left"; ctx.font = "12px system-ui";
+    }
     lis.forEach((li, j) => li.classList.toggle("now", p.actions[j] === act));
     slider.value = i;
   }
@@ -301,7 +348,7 @@ function card(p) {
       <select><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div>
     <div class="summary">${p.summary}</div>
     ${pathGroups[p.group].length > 1 ? `<div class="gmeta" style="margin:4px 0 0">Similar paths: ${pathGroups[p.group].filter(i => i !== p.id).map(i => "#" + i).join(", ")}</div>` : ""}
-    <ul class="acts">${p.actions.map(a => `<li data-t="${(a.t - p.t_inbound).toFixed(1)}s">${a.text}</li>`).join("")}</ul>`;
+    <ul class="acts">${p.actions.map(a => `<li data-t="${(a.t - p.t_inbound).toFixed(1)}s"${["shot","turnover","free throws","fouled"].includes(a.kind) ? ' style="font-weight:600"' : ""}>${a.text}</li>`).join("")}</ul>`;
   return el;
 }
 
@@ -319,7 +366,7 @@ function render() {
   let n = 0;
   for (const [g, ps] of order) {
     const pts = ps.reduce((s,p) => s + p.points, 0);
-    const kinds = {}; for (const p of ps) for (const a of p.actions) if (!a.kind.includes("pass")) kinds[a.kind] = (kinds[a.kind]||0) + 1;
+    const kinds = {}; for (const p of ps) for (const a of p.actions) if (!a.kind.includes("pass") && !["shot","turnover","free throws","fouled"].includes(a.kind)) kinds[a.kind] = (kinds[a.kind]||0) + 1;
     const top = Object.entries(kinds).sort((a,b) => b[1]-a[1]).slice(0,3).map(([k]) => k).join(", ");
     const sec = document.createElement("section");
     const fin = {}; for (const p of ps) if (p.finisher) fin[p.finisher] = (fin[p.finisher]||0) + 1;
