@@ -73,7 +73,7 @@ class SlotLabels:
 
 
 class Renderer:
-    def __init__(self, colors, title: str = "", trail_s: float = 2.5, half: str | None = "left"):
+    def __init__(self, colors, title: str = "", trail_s: float = 2.5, half: str | None = "auto"):
         self.colors = colors
         self.team_bgr = {colors.names[0]: colors.draw_bgr[0], colors.names[1]: colors.draw_bgr[1], "REF": REF_BGR}
         self.hist: dict[int, deque] = defaultdict(lambda: deque(maxlen=120))
@@ -133,10 +133,15 @@ class Renderer:
             if res.ball_court is not None:
                 self.ball_hist.append((t, res.ball_court))
 
-        # --- live 2D court (top right) ----------------------------------------
+        # --- side column: live 2D court + status + player list -----------------
+        # Drawn next to the video (not on top of it) so nothing covers the game.
         H, W = img.shape[:2]
-        mm_w, mm_h = 520, 290
-        x0, y0 = W - mm_w - 20, 20
+        col_w = max(int(W * 0.4), 380)
+        sc = col_w / 560.0                      # text scale relative to a 560 px column
+        col = np.full((H, col_w, 3), (24, 22, 20), np.uint8)
+        pad = int(14 * sc)
+        mm_w = col_w - 2 * pad
+        mm_h = int(mm_w * 0.56)
         pts, labels, trails = defaultdict(list), defaultdict(list), defaultdict(list)
         for p in res.players:
             if p.team in ("?",):
@@ -148,32 +153,51 @@ class Renderer:
                 trails[p.team].append(tr)
         mcol = dict(tc)
         mcol[self.colors.names[1]] = (30, 30, 30)
-        mm = minimap({k: np.array(v) for k, v in pts.items()}, size=(mm_w, mm_h), trails=trails,
-                     ball=res.ball_court, labels=labels, colors=mcol, half=self.half)
-        _panel(img, x0 - 8, y0 - 8, x0 + mm_w + 8, y0 + mm_h + 34)
-        img[y0:y0 + mm_h, x0:x0 + mm_w] = mm
-        n_team = {k: len(v) for k, v in pts.items()}
-        cap = "  ".join(f"{k}: {n_team.get(k, 0)}" for k in (*self.colors.names, "REF"))
-        cv2.putText(img, f"LIVE COURT   {cap}", (x0, y0 + mm_h + 22), FONT, 0.5, (235, 235, 235), 1, cv2.LINE_AA)
-
-        # --- info panel (left of the court map) -------------------------------
-        px1, py1 = x0 - 330, 20
-        _panel(img, px1, py1, x0 - 18, py1 + 175)
         a, b = self.colors.names
-        lines = [
-            self.title or "Broadcast tracking",
-            f"{a} ({self.colors.kinds[0]}) vs {b} ({self.colors.kinds[1]})",
-            f"t = {t:5.2f} s" + (f"   {fps:4.1f} fps" if fps else ""),
-            f"court lock: {'ON' if res.calibrated else 'LOST'}  ({res.n_line_matches} line pts)",
-            f"players on court: {sum(1 for p in res.players if p.team in self.colors.names)}",
-            "ball: " + ("seen" if res.ball_px is not None else "not detected"),
+        y = pad + int(22 * sc)
+        cv2.putText(col, self.title or "Broadcast tracking", (pad, y), FONT, 0.62 * sc, (120, 220, 255), 1, cv2.LINE_AA)
+        y += int(10 * sc)
+        half = self.half
+        if half == "auto":   # zoom the map on the end where the players are
+            xs = [xy[0] for v in pts.values() for xy in v]
+            if xs:
+                self._half_x = 0.9 * getattr(self, "_half_x", float(np.mean(xs))) + 0.1 * float(np.mean(xs))
+            half = None if not hasattr(self, "_half_x") else ("left" if self._half_x < 47 else "right")
+        mm = minimap({k: np.array(v) for k, v in pts.items()}, size=(mm_w, mm_h), trails=trails,
+                     ball=res.ball_court, labels=labels, colors=mcol, half=half)
+        if y + mm_h < H:
+            col[y:y + mm_h, pad:pad + mm_w] = mm
+        y += mm_h + int(26 * sc)
+        lock = "ON" if res.calibrated else "LOST - press C on this view"
+        status = [
+            (f"{a} ({self.colors.kinds[0]})  vs  {b} ({self.colors.kinds[1]})", (230, 230, 230)),
+            (f"court lock: {lock}", (120, 230, 120) if res.calibrated else (80, 80, 255)),
+            (f"{fps:4.1f} fps   t = {t:6.1f} s" if fps else f"t = {t:6.1f} s", (200, 200, 200)),
+            ("ball: " + ("seen" if res.ball_px is not None else "not detected"), (200, 200, 200)),
         ]
-        if res.camera_cut:
-            lines.append("CAMERA CUT - recalibrate")
-        for k, s in enumerate(lines):
-            col = (120, 220, 255) if k == 0 else ((80, 80, 255) if "LOST" in s or "CUT" in s else (230, 230, 230))
-            cv2.putText(img, s, (px1 + 12, py1 + 26 + 24 * k), FONT, 0.55 if k == 0 else 0.5, col, 1, cv2.LINE_AA)
+        for text, c in status:
+            if y < H - 4:
+                cv2.putText(col, text, (pad, y), FONT, 0.52 * sc, c, 1, cv2.LINE_AA)
+            y += int(24 * sc)
+        y += int(6 * sc)
+        for team in self.colors.names:            # player list with speed and position
+            rows = sorted(((num.get(p.track_id) or 9, p) for p in res.players if p.team == team), key=lambda r: r[0])
+            if y < H - 4:
+                cv2.putText(col, f"{team}: {len(rows)} on screen", (pad, y), FONT, 0.5 * sc,
+                            tc.get(team, (200, 200, 200)) if team != self.colors.names[1] else (235, 235, 235),
+                            1, cv2.LINE_AA)
+            y += int(22 * sc)
+            for k, p in rows:
+                sp = self.speed_mph(p.track_id, t)
+                xy = court[p.track_id]
+                line = f"  {team} {k if k != 9 else '?'}   ({xy[0]:4.0f},{xy[1]:4.0f}) ft" + (f"   {sp:4.1f} mph" if sp is not None else "")
+                if y < H - 4:
+                    cv2.putText(col, line, (pad, y), FONT, 0.45 * sc, (210, 210, 210), 1, cv2.LINE_AA)
+                y += int(19 * sc)
+            y += int(6 * sc)
         if not res.calibrated:
-            _text_box(img, "Court calibration lost (camera cut / replay). Press C to recalibrate.",
-                      (W // 2 - 360, H // 2), bg=(40, 40, 160), scale=0.7, th=2)
-        return img
+            _text_box(img, "Court lock lost (replay / other camera). Waiting for the main camera,",
+                      (int(W * 0.08), H // 2 - int(18 * sc)), bg=(40, 40, 160), scale=0.6 * sc, th=1)
+            _text_box(img, "or press C to calibrate this view.",
+                      (int(W * 0.08), H // 2 + int(14 * sc)), bg=(40, 40, 160), scale=0.6 * sc, th=1)
+        return np.hstack([img, col])

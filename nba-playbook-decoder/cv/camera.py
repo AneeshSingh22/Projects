@@ -9,7 +9,9 @@ every frame:
      re-fit the homography to those matches. This snaps back onto the real lines
      every frame, so errors don't pile up.
   3. watch for camera cuts (replays, close-ups): if the frame changes completely or
-     too few lines are found, the tracker reports it's lost.
+     too few lines are found for a few frames, the tracker is lost.
+  4. while it's locked it remembers camera positions (keyframes) as the camera pans
+     from one end to the other; when lost, it tries those to re-lock by itself.
 """
 from __future__ import annotations
 
@@ -21,6 +23,9 @@ import numpy as np
 from court import court_polylines
 
 H_COURT_SIZE = (94.0, 50.0)
+# Share of the visible court-line points that must land on painted lines.
+TRACK_FIT = 0.22    # to keep the lock from frame to frame
+RELOCK_FIT = 0.30   # to re-lock after a cut (stricter: no history to lean on)
 
 
 def _sample_court_points(step_ft: float = 1.0) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -59,13 +64,19 @@ class CourtTracker:
         self.orb = cv2.ORB_create(1500)
         self.lost = False
         self.lost_frames = 0
-        self.H_start = self.Hc.copy()
+        self.fails = 0
+        self.frame_i = 0
+        self.frame_w = 1920
+        self.keyframes = [self.Hc.copy()]
+        self.last_ratio = 0.0
+        self._P = np.array([p for p, _ in self.samples], np.float64)
+        self._D = np.array([d for _, d in self.samples], np.float64)
 
-    def _sane(self, Hc) -> bool:
+    def _sane(self, Hc, ref=None) -> bool:
         """Reject homographies that would mean the camera teleported or flipped."""
         corners = np.array([[0, 0], [94, 0], [94, 50], [0, 50]], np.float64).reshape(-1, 1, 2)
         a = cv2.perspectiveTransform(corners, Hc).reshape(-1, 2)
-        b = cv2.perspectiveTransform(corners, self.Hc).reshape(-1, 2)
+        b = cv2.perspectiveTransform(corners, self.Hc if ref is None else ref).reshape(-1, 2)
         if not np.all(np.isfinite(a)):
             return False
         area = lambda q: 0.5 * abs(np.dot(q[:, 0], np.roll(q[:, 1], 1)) - np.dot(q[:, 1], np.roll(q[:, 0], 1)))
@@ -76,6 +87,7 @@ class CourtTracker:
         self.Hc = np.linalg.inv(H_img_to_court)
         self.prev_gray = None
         self.lost = False
+        self.fails = 0
 
     # ---- helpers -------------------------------------------------------------
     @staticmethod
@@ -115,96 +127,130 @@ class CourtTracker:
         return M
 
     def _refine(self, gray, Hc, mask):
-        """Snap the projected court lines onto the painted lines in this frame."""
+        """Snap the projected court lines onto the painted lines in this frame (vectorised)."""
         h, w = gray.shape
         g = cv2.GaussianBlur(gray, (3, 3), 0).astype(np.float32)
-        court_pts, img_pts = [], []
+        q = cv2.perspectiveTransform(self._P.reshape(-1, 1, 2), Hc).reshape(-1, 2)
+        q2 = cv2.perspectiveTransform((self._P + self._D * 0.5).reshape(-1, 1, 2), Hc).reshape(-1, 2)
+        m = self.search + 8
+        ok = np.all(np.isfinite(q), axis=1) & (q[:, 0] > m) & (q[:, 0] < w - m) & (q[:, 1] > m) & (q[:, 1] < h - m)
+        if ok.sum() < self.min_matches:
+            return None, int(ok.sum())
+        idx = np.where(ok)[0]
+        idx = idx[mask[q[idx, 1].astype(int), q[idx, 0].astype(int)] > 0]
+        t = q2[idx] - q[idx]
+        nt = np.linalg.norm(t, axis=1)
+        keep = nt > 1e-3
+        idx, t, nt = idx[keep], t[keep], nt[keep]
+        n = np.stack([-t[:, 1], t[:, 0]], axis=1) / nt[:, None]
         offs = np.arange(-self.search, self.search + 1)
-        for p, d in self.samples:
-            q = cv2.perspectiveTransform(np.array([[p]], np.float64), Hc)[0, 0]
-            q2 = cv2.perspectiveTransform(np.array([[p + d * 0.5]], np.float64), Hc)[0, 0]
-            if not (8 + self.search < q[0] < w - 8 - self.search and 8 + self.search < q[1] < h - 8 - self.search):
-                continue
-            if mask[int(q[1]), int(q[0])] == 0:
-                continue
-            t = q2 - q
-            nt = np.linalg.norm(t)
-            if nt < 1e-3:
-                continue
-            n = np.array([-t[1], t[0]]) / nt
-            xs = (q[0] + n[0] * offs).astype(int)
-            ys = (q[1] + n[1] * offs).astype(int)
-            prof = g[ys, xs]
-            dev = prof - np.median(prof)
-            k = int(np.argmax(np.abs(dev)))
-            if abs(dev[k]) < 30:
-                continue
-            # sub-pixel: weighted centre of the line pixels around the peak
-            sign = np.sign(dev[k])
-            sel = np.arange(max(k - 3, 0), min(k + 4, len(offs)))
-            wts = np.clip(sign * dev[sel], 0, None)
-            if wts.sum() <= 0:
-                continue
-            o = float((offs[sel] * wts).sum() / wts.sum())
-            court_pts.append(p)
-            img_pts.append(q + n * o)
+        xs = (q[idx, 0:1] + n[:, 0:1] * offs).astype(int)
+        ys = (q[idx, 1:2] + n[:, 1:2] * offs).astype(int)
+        prof = g[ys, xs]                                    # (N, 2S+1) brightness across each line
+        dev = prof - np.median(prof, axis=1, keepdims=True)
+        k = np.argmax(np.abs(dev), axis=1)
+        peak = dev[np.arange(len(k)), k]
+        good = np.abs(peak) >= 30
+        if good.sum() < self.min_matches:
+            return None, int(good.sum())
+        # sub-pixel centre of the line around the peak
+        win = np.clip(k[:, None] + np.arange(-3, 4), 0, len(offs) - 1)
+        wts = np.clip(np.sign(peak)[:, None] * np.take_along_axis(dev, win, axis=1), 0, None)
+        o = (offs[win] * wts).sum(axis=1) / np.maximum(wts.sum(axis=1), 1e-6)
+        sel = good & (wts.sum(axis=1) > 0)
+        court_pts = self._P[idx[sel]]
+        img_pts = q[idx[sel]] + n[sel] * o[sel, None]
         if len(court_pts) < self.min_matches:
             return None, len(court_pts)
-        H, inl = cv2.findHomography(np.float64(court_pts), np.float64(img_pts), cv2.RANSAC, 2.5)
+        H, inl = cv2.findHomography(court_pts, img_pts, cv2.RANSAC, 2.5)
+        self.last_ratio = float(inl.sum()) / max(len(idx), 1) if H is not None else 0.0
         if H is None:
             return None, len(court_pts)
         return H, int(inl.sum())
 
+    def _snap(self, gray, Hc, mask, iters=3):
+        n = 0
+        for _ in range(iters):
+            H2, n = self._refine(gray, Hc, mask)
+            if H2 is None:
+                return Hc, n
+            Hc = H2
+        return Hc / Hc[2, 2], n
+
+    # ---- keyframes: remembered camera positions -------------------------------
+    def _remember(self, t_index):
+        """Keep a library of calibrations for different camera positions (left end,
+        right end, zoomed in...). When the lock is lost, these are tried to re-lock."""
+        centre = cv2.perspectiveTransform(np.array([[[47.0, 25.0]]]), self.Hc)[0, 0]
+        for k in self.keyframes:
+            c = cv2.perspectiveTransform(np.array([[[47.0, 25.0]]]), k)[0, 0]
+            if np.linalg.norm(c - centre) < 0.12 * self.frame_w:
+                return
+        self.keyframes.append(self.Hc.copy())
+        self.keyframes = self.keyframes[-40:]
+
+    def _try_relock(self, gray, ignore_rects):
+        """Try the last good calibration and the remembered camera positions."""
+        cands = [self.Hc] + self.keyframes[::-1]
+        start = (self.lost_frames // 2) * 4
+        order = [cands[0]] + [cands[1 + (start + i) % max(len(cands) - 1, 1)] for i in range(min(4, len(cands) - 1))]
+        best, best_n = None, 0
+        for H0 in order:
+            mask = self._floor_mask(gray.shape, H0, (), ignore_rects)
+            Hc, n = self._snap(gray, H0, mask)
+            # Most of the lines that should be visible must really be there: logos and
+            # ads have strong edges too, and a half-fitting court is a false lock.
+            if n > best_n and self.last_ratio >= RELOCK_FIT and self._sane(Hc, ref=H0):
+                best, best_n = Hc, n
+        if best is not None and best_n >= int(1.5 * self.min_matches):
+            return best, best_n
+        return None, best_n
+
     # ---- main entry ----------------------------------------------------------
     def update(self, frame_bgr, player_boxes=(), ignore_rects=()) -> TrackState:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        self.frame_w = gray.shape[1]
+        self.frame_i += 1
         hist = self._hist(gray)
         cut = self.prev_hist is not None and cv2.compareHist(self.prev_hist, hist, cv2.HISTCMP_CORREL) < 0.6
         self.prev_hist = hist
-        if cut:
-            # New camera angle (replay, close-up, next play in a highlight reel): the old
-            # calibration means nothing now. Stay lost until recalibrated.
+        if cut and not self.lost:
             self.prev_gray = None
             self.lost = True
             self.lost_frames = 0
-            return TrackState(self.Hc, False, 0, cut=True)
         if self.lost:
-            # Broadcasts usually come back to the same main camera after a replay or
-            # close-up. Every few frames, try snapping the last good calibration onto
-            # the court lines again; resume when it clearly fits.
+            # Broadcasts come back to the main camera after replays and close-ups, often
+            # pointed at the other basket. Try the remembered positions every other frame.
             self.lost_frames += 1
-            if self.lost_frames % 5 == 0:
-                # no player masking here: RANSAC copes with them, and we need every line point
-                mask = self._floor_mask(gray.shape, self.Hc, (), ignore_rects)
-                Hc, n = self.Hc, 0
-                for _ in range(3):
-                    H2, n = self._refine(gray, Hc, mask)
-                    if H2 is None:
-                        break
-                    Hc = H2
-                if n >= int(1.5 * self.min_matches) and self._sane(Hc):
-                    self.Hc = Hc / Hc[2, 2]
-                    self.lost = False
+            if self.lost_frames % 2 == 1:
+                Hc, n = self._try_relock(gray, ignore_rects)
+                if Hc is not None:
+                    self.Hc, self.lost, self.fails = Hc, False, 0
                     self.prev_gray = gray
-                    self.prev_mask = mask
+                    self.prev_mask = self._floor_mask(gray.shape, self.Hc, player_boxes, ignore_rects)
                     return TrackState(self.Hc, True, n)
-            return TrackState(self.Hc, False, 0)
+            return TrackState(self.Hc, False, 0, cut=cut)
 
         mask = self._floor_mask(gray.shape, self.Hc, player_boxes, ignore_rects)
         M = self._predict_motion(gray, mask)
-        Hc = M @ self.Hc
-        n = 0
-        for _ in range(3):  # a few snap iterations
-            H2, n = self._refine(gray, Hc, mask)
-            if H2 is None:
-                break
-            Hc = H2
-        ok = n >= self.min_matches and self._sane(Hc)
+        Hc, n = self._snap(gray, M @ self.Hc, mask)
+        ok = n >= self.min_matches and self.last_ratio >= TRACK_FIT and self._sane(Hc)
         if ok:
-            self.Hc = Hc / Hc[2, 2]
+            self.Hc, self.fails = Hc, 0
+            if self.frame_i % 10 == 0:
+                self._remember(self.frame_i)
+        else:
+            self.fails += 1
+            if self.fails >= 3:          # a fast pan or a cut the histogram didn't catch
+                self.lost, self.lost_frames = True, 0
         self.prev_gray = gray
         self.prev_mask = self._floor_mask(gray.shape, self.Hc, player_boxes, ignore_rects)
         return TrackState(self.Hc, ok, n)
+
+    def add_keyframe(self, H_img_to_court: np.ndarray) -> None:
+        """Add a calibration for another camera position (e.g. the other basket)."""
+        self.keyframes.append(np.linalg.inv(H_img_to_court))
+        self.recalibrate(H_img_to_court)
 
     @property
     def H_img_to_court(self) -> np.ndarray:

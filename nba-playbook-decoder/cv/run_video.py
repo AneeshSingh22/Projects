@@ -72,7 +72,7 @@ def main() -> None:
     cap.set(cv2.CAP_PROP_POS_MSEC, args.start * 1000)
     fps_in = cap.get(cv2.CAP_PROP_FPS) or 30
     W, Hh = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    writer = cv2.VideoWriter(str(out_dir / "tracked.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), min(fps_in, 30), (W, Hh))
+    writer = None  # created on the first frame (the output is wider: video + side column)
 
     results, times, rows = [], [], []
     t0, n = time.time(), 0
@@ -86,14 +86,19 @@ def main() -> None:
         res = pipe.process(frame)
         n += 1
         speed = n / (time.time() - t0)
-        writer.write(rend.draw(frame, res, t - args.start, fps=speed))
+        drawn = rend.draw(frame, res, t - args.start, fps=speed)
+        if writer is None:
+            writer = cv2.VideoWriter(str(out_dir / "tracked.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
+                                     min(fps_in, 30), drawn.shape[1::-1])
+        writer.write(drawn)
         results.append(res)
         times.append(t - args.start)
         for p in res.players:
             rows.append([res.index, round(t - args.start, 3), p.track_id, p.team, round(p.court[0], 2), round(p.court[1], 2)])
         if n % 25 == 0:
             print(f"{n} frames  {speed:.1f} fps  court lock {'ON' if res.calibrated else 'LOST'}", flush=True)
-    writer.release()
+    if writer is not None:
+        writer.release()
 
     with open(out_dir / "tracks.csv", "w", newline="") as f:
         csv.writer(f).writerows([["frame", "t", "track", "team", "x_ft", "y_ft"]] + rows)

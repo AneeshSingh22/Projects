@@ -7,15 +7,16 @@
 2. Calibrate: click 4+ court landmarks on that frame (see calibrate.py), ENTER.
    Then drag boxes over the scoreboard / logos to ignore, ESC.
 3. The "NBA live tracking" window shows the broadcast with player tags and a live
-   2D court. Keep it on the other half of the screen or a second monitor so it
-   doesn't capture itself.
+   2D court. It opens beside the game, can be dragged and resized, and on Windows 10/11
+   it's hidden from the screen capture, so it can't film itself.
 
 Keys in the tracking window:
-   C  recalibrate (after the camera switched to a different angle for a while)
+   C  calibrate the current view. Do it once at each basket: the tracker remembers both
+      (and every view it sees while locked) and re-locks by itself after replays.
    SPACE  pause / resume      R  start/stop recording to out/live/*.mp4      Q  quit
 
-Speed: on a laptop GPU (e.g. MX450) yolo11n at --imgsz 960 runs ~10-20 fps. Without a
-CUDA build of PyTorch it runs on the CPU (a few fps). See cv/README.md.
+Speed: the status panel says whether the detector runs on the GPU or the CPU. On the CPU
+expect ~3-6 fps; with the CUDA build of PyTorch on a laptop GPU ~10-20. See cv/README.md.
 
 Test without a screen: --source clip.mp4 --calib calib.json --headless reads a file
 as if it were the screen.
@@ -42,6 +43,38 @@ from run_video import parse_teams  # noqa: E402
 WIN = "NBA live tracking"
 
 
+def exclude_from_capture(title: str) -> bool:
+    """Windows 10 2004+: make our window invisible to screen capture, so the tracker
+    never films its own output even when the window sits on top of the game."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, title)
+        return bool(hwnd) and bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))  # WDA_EXCLUDEFROMCAPTURE
+    except Exception:
+        return False
+
+
+def place_window(title: str, capture_box: dict | None, screen: dict | None, aspect: float, width: int = 0):
+    """Resizable window, placed beside the game when there's room (drag/resize it freely)."""
+    cv2.namedWindow(title, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    if screen and capture_box:
+        right_space = screen["left"] + screen["width"] - (capture_box["left"] + capture_box["width"])
+        left_space = capture_box["left"] - screen["left"]
+        if not width:
+            width = max(min(max(right_space, left_space) - 20, 1100), 560)
+        x = capture_box["left"] + capture_box["width"] + 10 if right_space >= left_space else max(screen["left"], capture_box["left"] - width - 10)
+        x = min(x, screen["left"] + screen["width"] - width)
+        cv2.resizeWindow(title, width, int(width / aspect))
+        cv2.moveWindow(title, int(x), int(screen["top"] + 40))
+    else:
+        width = width or 900
+        cv2.resizeWindow(title, width, int(width / aspect))
+
+
 class ScreenSource:
     def __init__(self, monitor: int = 1, region: tuple | None = None):
         import mss  # pip install mss
@@ -58,6 +91,7 @@ class ScreenSource:
                 x, y, w, h = 0, 0, small.shape[1], small.shape[0]
             region = (int(x / scale), int(y / scale), int(w / scale), int(h / scale))
         x, y, w, h = region
+        self.screen = mon
         self.box = {"left": mon["left"] + x, "top": mon["top"] + y, "width": w, "height": h}
         print("capturing", self.box)
 
@@ -70,6 +104,7 @@ class FileSource:
 
     def __init__(self, path):
         self.cap = cv2.VideoCapture(str(path))
+        self.box = self.screen = None
 
     def read(self):
         return self.cap.read()
@@ -89,9 +124,9 @@ def main() -> None:
     ap.add_argument("--source", type=Path, help="video file instead of the screen (testing)")
     ap.add_argument("--calib", type=Path, help="reuse a calibration JSON instead of clicking")
     ap.add_argument("--model", default="yolo11n.pt")
-    ap.add_argument("--imgsz", type=int, default=960)
-    ap.add_argument("--work-width", type=int, default=1280, help="frames are resized to this width before tracking")
-    ap.add_argument("--show-width", type=int, default=1280, help="width of the tracking window")
+    ap.add_argument("--imgsz", type=int, default=640, help="detector input size (640 fast, 960 more accurate)")
+    ap.add_argument("--work-width", type=int, default=960, help="frames are resized to this width before tracking")
+    ap.add_argument("--show-width", type=int, default=0, help="tracking window width (default: fits next to the game)")
     ap.add_argument("--headless", action="store_true", help="no window (testing)")
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE.parent / "out" / "live")
@@ -122,8 +157,9 @@ def main() -> None:
         H, ignore = got
 
     pipe = Pipeline(H, model_path=args.model, imgsz=args.imgsz, colors=colors, ignore_rects=tuple(ignore))
-    rend = Renderer(colors, title=f"LIVE  {colors.names[0]} vs {colors.names[1]}")
+    rend = Renderer(colors, title=f"LIVE  {colors.names[0]} vs {colors.names[1]}  [{pipe.device}]")
     writer, paused, n, t0 = None, False, 0, time.time()
+    window_ready = False
     last = time.time()
     fps = 0.0
     while True:
@@ -146,16 +182,26 @@ def main() -> None:
             break
         if args.headless:
             continue
-        cv2.imshow(WIN, fit_width(out, args.show_width))
+        if not window_ready:
+            place_window(WIN, src.box, src.screen, out.shape[1] / out.shape[0], args.show_width)
+        cv2.imshow(WIN, out)
         key = cv2.waitKey(1) & 0xFF
+        if not window_ready:
+            window_ready = True
+            if exclude_from_capture(WIN):
+                print("tracking window is hidden from screen capture: it can overlap the game")
+            else:
+                print("keep the tracking window outside the box around the game (it would film itself)")
         if key in (ord("q"), 27):
             break
         if key == ord(" "):
             paused = not paused
         if key in (ord("c"), ord("C")):
+            # Calibrate the current camera view. It's added to the remembered views, so
+            # do it once for each basket and the tracker can switch between them itself.
             got = interactive(frame)
             if got is not None:
-                pipe.camera.recalibrate(got[0])
+                pipe.camera.add_keyframe(got[0])
                 pipe.ignore_rects = tuple(tuple(r) for r in got[1]) or pipe.ignore_rects
         if key in (ord("r"), ord("R")):
             if writer is None:

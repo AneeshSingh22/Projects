@@ -115,6 +115,13 @@ class Pipeline:
         self.camera = None  # created on the first frame (search window scales with frame size)
         self.votes: dict[int, Counter] = defaultdict(Counter)
         self.i = 0
+        self.prev_boxes: list = []
+        try:
+            import torch
+            self.device = "GPU (" + torch.cuda.get_device_name(0) + ")" if torch.cuda.is_available() else "CPU"
+        except Exception:
+            self.device = "CPU"
+        print("detector running on", self.device)
 
     def team_of(self, tid: int) -> str:
         c = self.votes[tid]
@@ -124,6 +131,17 @@ class Pipeline:
         return team if team != "?" else (c.most_common(2)[1][0] if len(c) > 1 else "?")
 
     def process(self, frame) -> FrameResult:
+        # Court lock first (masking last frame's players): when the camera is on a
+        # replay / close-up there's nothing to track, so we skip the expensive detector.
+        if self.camera is None:
+            self.camera = CourtTracker(self.H_img_to_court, search_px=max(6, int(14 * frame.shape[1] / 1920)))
+        st = self.camera.update(frame, player_boxes=self.prev_boxes, ignore_rects=self.ignore_rects)
+        if not st.ok:
+            self.prev_boxes = []
+            res = FrameResult(self.i, [], None, None, self.camera.H_img_to_court, False, st.cut, st.n_matches)
+            self.i += 1
+            return res
+
         r = self.model.track(frame, persist=True, tracker="bytetrack.yaml", classes=[0, 32],
                              imgsz=self.imgsz, conf=self.conf, verbose=False)[0]
         boxes = r.boxes
@@ -141,10 +159,8 @@ class Pipeline:
                 continue
             tid = int(boxes.id[k]) if boxes.id is not None else -1
             people.append((tid, xyxy))
+        self.prev_boxes = [b for _, b in people]
 
-        if self.camera is None:
-            self.camera = CourtTracker(self.H_img_to_court, search_px=max(6, int(14 * frame.shape[1] / 1920)))
-        st = self.camera.update(frame, player_boxes=[b for _, b in people], ignore_rects=self.ignore_rects)
         H = self.camera.H_img_to_court
         players = []
         if st.ok:

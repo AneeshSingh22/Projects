@@ -77,7 +77,7 @@ def interactive(frame) -> tuple[np.ndarray, list] | None:
             if ev == cv2.EVENT_LBUTTONDOWN:
                 state["click"] = (x / scale, y / scale)
 
-        cv2.namedWindow(WIN, cv2.WINDOW_AUTOSIZE)
+        cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
         cv2.setMouseCallback(WIN, on_mouse)
         while True:
             view = cv2.resize(frame, None, fx=scale, fy=scale)

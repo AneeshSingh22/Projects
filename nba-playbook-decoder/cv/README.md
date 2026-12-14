@@ -41,10 +41,19 @@ python cv/run_video.py --video clips/play.mp4 --calib clips/play_calib.json --te
 python cv/live.py --teams BKN:black NO:red
 ```
 
-Drag a box around the game video in the screenshot, click the court landmarks, mark the
-scoreboard to ignore. The tracking window follows the game. **C** recalibrates, **R**
-records, **SPACE** pauses, **Q** quits. Keep the tracking window on the other half of the
-screen or a second monitor so it doesn't film itself.
+1. Put the game in a Chrome window (not full screen) on the left two-thirds of the screen.
+2. Drag a box around just the video in the screenshot that pops up, ENTER.
+3. Click the court landmarks (top bar tells you which; **M** switches basket, **N** skips),
+   ENTER, check the pink lines, ENTER, box the scoreboard, ESC.
+4. The tracking window opens beside the game: the video with tags on the left, the live
+   2D court, status and player list on the right. Drag and resize it freely. On Windows
+   10/11 it's hidden from the screen capture, so it can't film itself.
+
+Keys: **C** calibrates the current view. Do it once when play is at the other basket too:
+the tracker remembers both (plus every view it sees while locked) and re-locks by itself
+after replays and when the camera swings to the other end. **R** records, **SPACE**
+pauses, **Q** quits. The panel shows **[GPU]** or **[CPU]**: on the CPU expect ~5-8 fps,
+which is choppy but works; the CUDA install above makes it smooth.
 
 ## How it works
 
