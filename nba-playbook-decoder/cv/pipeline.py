@@ -108,6 +108,7 @@ class Pipeline:
     ignore_rects: tuple = ()          # screen areas to ignore (scoreboard, video player controls)
     court_margin_ft: float = 1.5
     calib_frame: object = None        # the frame H_img_to_court was made on (if known)
+    court_model: str | None = None    # court-keypoint model (.pt or "roboflow"): calibrates itself
     extra_views: tuple = ()           # more (H_img_to_court, frame) calibrations, e.g. the other basket
 
     def __post_init__(self):
@@ -118,6 +119,11 @@ class Pipeline:
         self.votes: dict[int, Counter] = defaultdict(Counter)
         self.i = 0
         self.prev_boxes: list = []
+        self._auto = None
+        if self.court_model:
+            from auto_calib import load_court_model
+
+            self._auto = load_court_model(self.court_model)
         try:
             import torch
             self.device = "GPU (" + torch.cuda.get_device_name(0) + ")" if torch.cuda.is_available() else "CPU"
@@ -136,8 +142,17 @@ class Pipeline:
         # Court lock first (masking last frame's players): when the camera is on a
         # replay / close-up there's nothing to track, so we skip the expensive detector.
         if self.camera is None:
-            self.camera = CourtTracker(self.H_img_to_court, search_px=max(6, int(14 * frame.shape[1] / 1920)))
+            H0 = self.H_img_to_court
+            if H0 is None:
+                H0 = self._auto.calibrate(frame, self.ignore_rects) if self._auto else None
+                if H0 is None:      # no court found yet (close-up, replay...): try again next frame
+                    res = FrameResult(self.i, [], None, None, np.eye(3), False, False, 0)
+                    self.i += 1
+                    return res
+                self.calib_frame = frame
+            self.camera = CourtTracker(H0, search_px=max(6, int(14 * frame.shape[1] / 1920)))
             self.camera.ignore_rects = self.ignore_rects
+            self.camera.court_model = self._auto
             if self.calib_frame is not None:
                 g = cv2.cvtColor(self.calib_frame, cv2.COLOR_BGR2GRAY)
                 self.camera.keyframes[0] = self.camera._make_keyframe(g, self.camera.Hc)

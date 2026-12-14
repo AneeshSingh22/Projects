@@ -69,6 +69,8 @@ class CourtTracker:
         self.frame_i = 0
         self.frame_w = 1920
         self.ignore_rects = ()
+        self.court_model = None   # optional CourtKeypointModel: finds the court with no calibration
+        self._last_bgr = None
         self.keyframes = [dict(Hc=self.Hc.copy(), kp=None, des=None)]   # image added on frame 1
         self.last_ratio = 0.0
         self._P = np.array([p for p, _ in self.samples], np.float64)
@@ -236,6 +238,10 @@ class CourtTracker:
             M = self._motion_from(kf, gray, full)
             if M is not None:
                 cands.append(M @ kf["Hc"])
+        if self.court_model is not None and self.lost_frames % 4 == 1:
+            Hm = self.court_model.calibrate(self._last_bgr, ignore_rects)
+            if Hm is not None:
+                cands.append(np.linalg.inv(Hm))
         best, best_n = None, 0
         for H0 in cands:
             if not self._sane(H0, ref=H0) or not np.all(np.isfinite(H0)):
@@ -253,6 +259,7 @@ class CourtTracker:
     # ---- main entry ----------------------------------------------------------
     def update(self, frame_bgr, player_boxes=(), ignore_rects=()) -> TrackState:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        self._last_bgr = frame_bgr
         self.frame_w = gray.shape[1]
         self.frame_i += 1
         self.ignore_rects = ignore_rects

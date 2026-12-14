@@ -112,3 +112,41 @@ def minimap(points_by_team: dict, size=(470, 250), trails: dict | None = None, b
     if ball is not None and np.all(np.isfinite(ball)):
         cv2.circle(img, (int(sx(ball[0])), int(sy(ball[1]))), 5, (0, 110, 230), -1, cv2.LINE_AA)
     return img
+
+
+# ---- keypoints for the court-keypoint model -------------------------------------------
+# 12 per end (left end listed, right end mirrored) + 4 on the half-court line.
+_END = [
+    ("baseline near corner", 0.0, 0.0), ("baseline far corner", 0.0, 50.0),
+    ("baseline near lane", 0.0, 17.0), ("baseline far lane", 0.0, 33.0),
+    ("free-throw near lane", 19.0, 17.0), ("free-throw far lane", 19.0, 33.0),
+    ("baseline near corner-3", 0.0, 3.0), ("baseline far corner-3", 0.0, 47.0),
+    ("near corner-3 bend", 14.0, 3.0), ("far corner-3 bend", 14.0, 47.0),
+    ("top of 3-point arc", 29.0, 25.0), ("top of free-throw circle", 25.0, 25.0),
+]
+COURT_KEYPOINTS = (
+    [(f"L {n}", x, y) for n, x, y in _END]
+    + [(f"R {n}", L - x, y) for n, x, y in _END]
+    + [("half near sideline", 47.0, 0.0), ("half far sideline", 47.0, 50.0),
+       ("center circle near", 47.0, 19.0), ("center circle far", 47.0, 31.0)]
+)
+KEYPOINT_XY = np.array([(x, y) for _, x, y in COURT_KEYPOINTS], float)
+# A left-right flipped frame shows the court mirrored end to end: left points <-> right points.
+FLIP_IDX = list(range(12, 24)) + list(range(0, 12)) + [24, 25, 26, 27]
+
+
+def project_visible(H_court_to_img: np.ndarray, pts: np.ndarray, w: int, h: int):
+    """Project court points into the frame. Returns (pixels, visible mask).
+
+    A homography also maps points *behind* the camera (past the horizon) to finite
+    pixels, sometimes inside the frame. Those are rejected by checking that the point
+    is on the same side of the camera as the middle of the picture."""
+    pts = np.asarray(pts, float).reshape(-1, 2)
+    hom = np.c_[pts, np.ones(len(pts))] @ H_court_to_img.T
+    centre_court = np.linalg.inv(H_court_to_img) @ np.array([w / 2, h / 2, 1.0])
+    front = np.sign((H_court_to_img @ centre_court)[2])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        px = hom[:, :2] / hom[:, 2:3]
+    vis = (np.sign(hom[:, 2]) == front) & np.all(np.isfinite(px), axis=1) \
+        & (px[:, 0] >= 0) & (px[:, 0] < w) & (px[:, 1] >= 0) & (px[:, 1] < h)
+    return px, vis

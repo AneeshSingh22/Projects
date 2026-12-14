@@ -48,8 +48,9 @@ def parse_rect(s: str) -> tuple:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", required=True, type=Path)
-    ap.add_argument("--calib", required=True, type=Path, nargs="+",
+    ap.add_argument("--calib", type=Path, nargs="+", default=[],
                     help="one or more JSONs from calibrate.py, e.g. one per basket")
+    ap.add_argument("--court-model", help="court-keypoint model (.pt): calibrates by itself, no clicks needed")
     ap.add_argument("--teams", nargs=2, default=["NO:red", "BKN:black"], help="NAME:color NAME:color (red, black, white, blue, green, yellow)")
     ap.add_argument("--ignore", nargs="*", default=[], help="x1,y1,x2,y2 screen areas to ignore (scoreboard, player controls)")
     ap.add_argument("--start", type=float, default=0.0, help="seconds")
@@ -62,14 +63,17 @@ def main() -> None:
 
     colors = parse_teams(args.teams)
     from calibrate import load
+    if not args.calib and not args.court_model:
+        sys.exit("give --calib (from calibrate.py) and/or --court-model")
     views = [load(c) for c in args.calib]
-    H, calib_ignore, calib_frame = views[0]
+    H, calib_ignore, calib_frame = views[0] if views else (None, [], None)
     out_dir = args.out / args.video.stem
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ignore = tuple({tuple(r) for v in views for r in v[1]}) + tuple(parse_rect(r) for r in args.ignore)
     pipe = Pipeline(H, model_path=args.model, imgsz=args.imgsz, colors=colors, ignore_rects=ignore,
-                    calib_frame=calib_frame, extra_views=tuple((v[0], v[2]) for v in views[1:]))
+                    calib_frame=calib_frame, extra_views=tuple((v[0], v[2]) for v in views[1:]),
+                    court_model=args.court_model)
     rend = Renderer(colors, title=args.title or args.video.stem[:40])
 
     cap = cv2.VideoCapture(str(args.video))

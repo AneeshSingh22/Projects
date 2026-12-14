@@ -55,6 +55,37 @@ after replays and when the camera swings to the other end. **R** records, **SPAC
 pauses, **Q** quits. The panel shows **[GPU]** or **[CPU]**: on the CPU expect ~5-8 fps,
 which is choppy but works; the CUDA install above makes it smooth.
 
+## No clicking: automatic court calibration
+
+Two ways to let a model find the court by itself (`--court-model` on `run_video.py` and
+`live.py`, with or without `--calib`):
+
+**A. Roboflow's ready-made NBA court model (easiest, nothing to train).** Their
+`basketball-court-detection-2` model finds 33 court landmarks on NBA broadcasts.
+1. Make a free account at roboflow.com, copy your API key (Settings → API Keys).
+2. `pip install inference supervision`
+3. `$env:ROBOFLOW_API_KEY = "your key"` (PowerShell, once per terminal)
+4. `python cv/live.py --court-model roboflow --teams BKN:black NO:red`
+
+The weights download once, then it runs on your laptop.
+
+**B. Your own model that keeps getting better (self-training).**
+1. Calibrate a few clips once (both baskets) with `calibrate.py`.
+2. Turn every well-locked frame into labelled training data automatically:
+   `python cv/autolabel.py --video clips/game1.mp4 --calib clips/left.json clips/right.json`
+   (run it for each clip; they all add to `datasets/court/`; `preview/` shows the labels).
+3. Zip it (`Compress-Archive -Path datasets\court\* -DestinationPath court_dataset.zip -Force`)
+   and train in `cv/train_court_keypoints.ipynb` on a free Colab GPU (about an hour).
+4. Put the downloaded `court_kpts.pt` in `models\` and use `--court-model models/court_kpts.pt`.
+
+Every new game you run with the model can be auto-labelled again (step 2) and the model
+retrained: more arenas and camera angles each round. Training happens between games, not
+during them: retraining live would be too slow on a laptop and would teach the model its
+own mistakes.
+
+With a court model, the tracker also uses it to re-lock after replays and at the other
+basket, so even views it has never seen get picked up.
+
 ## How it works
 
 | File | Step |
@@ -65,6 +96,9 @@ which is choppy but works; the CUDA install above makes it smooth.
 | `pipeline.py` | YOLO (people + ball) + ByteTrack IDs, feet → court, drops bench/fans, team by jersey colour, referees by their long trousers |
 | `render.py` | The overlay: player tags with stable 1–5 numbers per team, speed, court lines, minimap with trails, status panel |
 | `export.py` | Stitches tracker IDs into 5 players per team, resamples to 25 fps, builds a `Possession` so `playbook/` runs on video |
+| `auto_calib.py` | Court-keypoint models (yours or Roboflow's) → calibration with no clicks |
+| `autolabel.py` | Calibrated clips → court-keypoint training data, no hand labelling |
+| `train_court_keypoints.ipynb` | Trains the court-keypoint model on a free Colab GPU |
 | `run_video.py` / `live.py` | Clip runner / screen-capture runner |
 
 ## First test: Pelicans at Nets, Dec 10 2026 (13 s highlight clip)

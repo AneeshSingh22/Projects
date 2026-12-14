@@ -122,6 +122,7 @@ def main() -> None:
     ap.add_argument("--region", help="x,y,w,h of the game video on screen")
     ap.add_argument("--source", type=Path, help="video file instead of the screen (testing)")
     ap.add_argument("--calib", type=Path, nargs="+", help="reuse calibration JSONs instead of clicking")
+    ap.add_argument("--court-model", help="court-keypoint model (.pt): no clicking at all")
     ap.add_argument("--model", default="yolo11n.pt")
     ap.add_argument("--imgsz", type=int, default=640, help="detector input size (640 fast, 960 more accurate)")
     ap.add_argument("--work-width", type=int, default=960, help="frames are resized to this width before tracking")
@@ -145,6 +146,8 @@ def main() -> None:
         views = [load(c, width=frame.shape[1]) for c in args.calib]
         H, ignore, calib_frame = views[0]
         extra = tuple((v[0], v[2]) for v in views[1:])
+    elif args.court_model:
+        H, ignore = None, []       # the model finds the court by itself
     else:
         got = interactive(frame)
         if got is None:
@@ -152,7 +155,7 @@ def main() -> None:
         H, ignore = got
 
     pipe = Pipeline(H, model_path=args.model, imgsz=args.imgsz, colors=colors, ignore_rects=tuple(ignore),
-                    calib_frame=calib_frame, extra_views=extra)
+                    calib_frame=calib_frame, extra_views=extra, court_model=args.court_model)
     rend = Renderer(colors, title=f"LIVE  {colors.names[0]} vs {colors.names[1]}  [{pipe.device}]")
     writer, paused, n, t0 = None, False, 0, time.time()
     window_ready = False
@@ -197,7 +200,10 @@ def main() -> None:
             # do it once for each basket and the tracker can switch between them itself.
             got = interactive(frame)
             if got is not None:
-                pipe.camera.add_keyframe(got[0], frame)
+                if pipe.camera is None:
+                    pipe.H_img_to_court = got[0]
+                else:
+                    pipe.camera.add_keyframe(got[0], frame)
                 pipe.ignore_rects = tuple(tuple(r) for r in got[1]) or pipe.ignore_rects
         if key in (ord("r"), ord("R")):
             if writer is None:
