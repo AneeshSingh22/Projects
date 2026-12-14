@@ -24,7 +24,6 @@ as if it were the screen.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from pathlib import Path
@@ -122,7 +121,7 @@ def main() -> None:
     ap.add_argument("--monitor", type=int, default=1)
     ap.add_argument("--region", help="x,y,w,h of the game video on screen")
     ap.add_argument("--source", type=Path, help="video file instead of the screen (testing)")
-    ap.add_argument("--calib", type=Path, help="reuse a calibration JSON instead of clicking")
+    ap.add_argument("--calib", type=Path, nargs="+", help="reuse calibration JSONs instead of clicking")
     ap.add_argument("--model", default="yolo11n.pt")
     ap.add_argument("--imgsz", type=int, default=640, help="detector input size (640 fast, 960 more accurate)")
     ap.add_argument("--work-width", type=int, default=960, help="frames are resized to this width before tracking")
@@ -140,23 +139,20 @@ def main() -> None:
         sys.exit("no frames")
     frame = fit_width(frame, args.work_width)
 
+    calib_frame, extra = frame, ()
     if args.calib:
-        c = json.loads(args.calib.read_text())
-        H = np.array(c["H_img_to_court"], float)
-        ignore = [tuple(r) for r in c.get("ignore", [])]
-        if c.get("frame_size") and c["frame_size"][0] != frame.shape[1]:
-            # calibration was made on a different resolution: rescale pixels
-            s = c["frame_size"][0] / frame.shape[1]
-            S = np.diag([s, s, 1.0])
-            H = H @ S
-            ignore = [tuple(int(v / s) for v in r) for r in ignore]
+        from calibrate import load
+        views = [load(c, width=frame.shape[1]) for c in args.calib]
+        H, ignore, calib_frame = views[0]
+        extra = tuple((v[0], v[2]) for v in views[1:])
     else:
         got = interactive(frame)
         if got is None:
             sys.exit("cancelled")
         H, ignore = got
 
-    pipe = Pipeline(H, model_path=args.model, imgsz=args.imgsz, colors=colors, ignore_rects=tuple(ignore))
+    pipe = Pipeline(H, model_path=args.model, imgsz=args.imgsz, colors=colors, ignore_rects=tuple(ignore),
+                    calib_frame=calib_frame, extra_views=extra)
     rend = Renderer(colors, title=f"LIVE  {colors.names[0]} vs {colors.names[1]}  [{pipe.device}]")
     writer, paused, n, t0 = None, False, 0, time.time()
     window_ready = False
@@ -201,7 +197,7 @@ def main() -> None:
             # do it once for each basket and the tracker can switch between them itself.
             got = interactive(frame)
             if got is not None:
-                pipe.camera.add_keyframe(got[0])
+                pipe.camera.add_keyframe(got[0], frame)
                 pipe.ignore_rects = tuple(tuple(r) for r in got[1]) or pipe.ignore_rects
         if key in (ord("r"), ord("R")):
             if writer is None:

@@ -107,6 +107,8 @@ class Pipeline:
     colors: TeamColors = field(default_factory=TeamColors)
     ignore_rects: tuple = ()          # screen areas to ignore (scoreboard, video player controls)
     court_margin_ft: float = 1.5
+    calib_frame: object = None        # the frame H_img_to_court was made on (if known)
+    extra_views: tuple = ()           # more (H_img_to_court, frame) calibrations, e.g. the other basket
 
     def __post_init__(self):
         from ultralytics import YOLO
@@ -135,6 +137,12 @@ class Pipeline:
         # replay / close-up there's nothing to track, so we skip the expensive detector.
         if self.camera is None:
             self.camera = CourtTracker(self.H_img_to_court, search_px=max(6, int(14 * frame.shape[1] / 1920)))
+            self.camera.ignore_rects = self.ignore_rects
+            if self.calib_frame is not None:
+                g = cv2.cvtColor(self.calib_frame, cv2.COLOR_BGR2GRAY)
+                self.camera.keyframes[0] = self.camera._make_keyframe(g, self.camera.Hc)
+            for Hx, fx in self.extra_views:
+                self.camera.add_keyframe(Hx, fx, make_current=False)
         st = self.camera.update(frame, player_boxes=self.prev_boxes, ignore_rects=self.ignore_rects)
         if not st.ok:
             self.prev_boxes = []

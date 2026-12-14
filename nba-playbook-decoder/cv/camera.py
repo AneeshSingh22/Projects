@@ -62,12 +62,14 @@ class CourtTracker:
         self.prev_gray = None
         self.prev_hist = None
         self.orb = cv2.ORB_create(1500)
+        self.orb_kf = cv2.ORB_create(4000)
         self.lost = False
         self.lost_frames = 0
         self.fails = 0
         self.frame_i = 0
         self.frame_w = 1920
-        self.keyframes = [self.Hc.copy()]
+        self.ignore_rects = ()
+        self.keyframes = [dict(Hc=self.Hc.copy(), kp=None, des=None)]   # image added on frame 1
         self.last_ratio = 0.0
         self._P = np.array([p for p, _ in self.samples], np.float64)
         self._D = np.array([d for _, d in self.samples], np.float64)
@@ -177,25 +179,67 @@ class CourtTracker:
             Hc = H2
         return Hc / Hc[2, 2], n
 
-    # ---- keyframes: remembered camera positions -------------------------------
-    def _remember(self, t_index):
-        """Keep a library of calibrations for different camera positions (left end,
-        right end, zoomed in...). When the lock is lost, these are tried to re-lock."""
+    # ---- keyframes: remembered camera views -----------------------------------
+    # Each keyframe = a calibration + the floor features (ORB) of that frame. To re-lock,
+    # we match the current frame's features against a keyframe: that gives the camera
+    # motion between the two views even if the camera has panned a long way, then the
+    # line snapping finishes the job.
+    def _view_mask(self, shape):
+        """Whole frame minus the scoreboard etc. The broadcast camera only rotates and
+        zooms, so the stands move with the floor and their features count too."""
+        m = np.full(shape, 255, np.uint8)
+        for x1, y1, x2, y2 in self.ignore_rects:
+            cv2.rectangle(m, (int(x1), int(y1)), (int(x2), int(y2)), 0, -1)
+        return m
+
+    def _make_keyframe(self, gray, Hc):
+        kp, des = self.orb_kf.detectAndCompute(gray, self._view_mask(gray.shape))
+        return dict(Hc=Hc.copy(), kp=kp, des=des)
+
+    def _remember(self, gray):
         centre = cv2.perspectiveTransform(np.array([[[47.0, 25.0]]]), self.Hc)[0, 0]
         for k in self.keyframes:
-            c = cv2.perspectiveTransform(np.array([[[47.0, 25.0]]]), k)[0, 0]
+            c = cv2.perspectiveTransform(np.array([[[47.0, 25.0]]]), k["Hc"])[0, 0]
             if np.linalg.norm(c - centre) < 0.12 * self.frame_w:
                 return
-        self.keyframes.append(self.Hc.copy())
-        self.keyframes = self.keyframes[-40:]
+        self.keyframes.append(self._make_keyframe(gray, self.Hc))
+        self.keyframes = self.keyframes[:2] + self.keyframes[2:][-30:]   # keep the hand-made ones
+
+    def _motion_from(self, kf, gray, mask):
+        """Homography keyframe image -> current image from ORB matches, or None."""
+        if kf.get("des") is None:
+            return None
+        kp, des = self.orb_kf.detectAndCompute(gray, mask)
+        if des is None or len(kp) < 30:
+            return None
+        matches = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(kf["des"], des, k=2)
+        good = [m[0] for m in matches if len(m) == 2 and m[0].distance < 0.8 * m[1].distance]
+        if len(good) < 25:
+            return None
+        p1 = np.float32([kf["kp"][m.queryIdx].pt for m in good])
+        p2 = np.float32([kp[m.trainIdx].pt for m in good])
+        M, inl = cv2.findHomography(p1, p2, cv2.RANSAC, 4.0)
+        if M is None or inl.sum() < 20:
+            return None
+        return M
 
     def _try_relock(self, gray, ignore_rects):
-        """Try the last good calibration and the remembered camera positions."""
-        cands = [self.Hc] + self.keyframes[::-1]
-        start = (self.lost_frames // 2) * 4
-        order = [cands[0]] + [cands[1 + (start + i) % max(len(cands) - 1, 1)] for i in range(min(4, len(cands) - 1))]
+        """Try the last good calibration and the remembered camera views."""
+        full = self._view_mask(gray.shape)
+        cands = [self.Hc]
+        # rotate through the keyframes a few at a time to keep each frame cheap
+        kfs = self.keyframes[::-1]
+        start = (self.lost_frames // 2) * 3
+        for i in range(min(3, len(kfs))):
+            kf = kfs[(start + i) % len(kfs)]
+            cands.append(kf["Hc"])
+            M = self._motion_from(kf, gray, full)
+            if M is not None:
+                cands.append(M @ kf["Hc"])
         best, best_n = None, 0
-        for H0 in order:
+        for H0 in cands:
+            if not self._sane(H0, ref=H0) or not np.all(np.isfinite(H0)):
+                continue
             mask = self._floor_mask(gray.shape, H0, (), ignore_rects)
             Hc, n = self._snap(gray, H0, mask)
             # Most of the lines that should be visible must really be there: logos and
@@ -211,6 +255,9 @@ class CourtTracker:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         self.frame_w = gray.shape[1]
         self.frame_i += 1
+        self.ignore_rects = ignore_rects
+        if self.frame_i == 1 and self.keyframes[0]["des"] is None:
+            self.keyframes[0] = self._make_keyframe(gray, self.keyframes[0]["Hc"])
         hist = self._hist(gray)
         cut = self.prev_hist is not None and cv2.compareHist(self.prev_hist, hist, cv2.HISTCMP_CORREL) < 0.6
         self.prev_hist = hist
@@ -238,7 +285,7 @@ class CourtTracker:
         if ok:
             self.Hc, self.fails = Hc, 0
             if self.frame_i % 10 == 0:
-                self._remember(self.frame_i)
+                self._remember(gray)
         else:
             self.fails += 1
             if self.fails >= 3:          # a fast pan or a cut the histogram didn't catch
@@ -247,10 +294,16 @@ class CourtTracker:
         self.prev_mask = self._floor_mask(gray.shape, self.Hc, player_boxes, ignore_rects)
         return TrackState(self.Hc, ok, n)
 
-    def add_keyframe(self, H_img_to_court: np.ndarray) -> None:
-        """Add a calibration for another camera position (e.g. the other basket)."""
-        self.keyframes.append(np.linalg.inv(H_img_to_court))
-        self.recalibrate(H_img_to_court)
+    def add_keyframe(self, H_img_to_court: np.ndarray, frame_bgr=None, make_current: bool = True) -> None:
+        """Add a calibration for another camera view (e.g. the other basket). Pass the
+        frame it was made on so the view can be recognised again later."""
+        Hc = np.linalg.inv(H_img_to_court)
+        if frame_bgr is not None:
+            self.keyframes.insert(1, self._make_keyframe(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY), Hc))
+        else:
+            self.keyframes.insert(1, dict(Hc=Hc, kp=None, des=None))
+        if make_current:
+            self.recalibrate(H_img_to_court)
 
     @property
     def H_img_to_court(self) -> np.ndarray:

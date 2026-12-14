@@ -1,11 +1,12 @@
 """Track a broadcast clip: annotated video + court coordinates + playbook replay page.
 
-    # 1. calibrate the first frame once (click 4+ court landmarks)
-    python cv/calibrate.py --video clips/play.mp4 --out clips/play_calib.json
+    # 1. calibrate one frame at each basket (click 4+ court landmarks)
+    python cv/calibrate.py --video clips/play.mp4 --time 2 --out clips/left.json
+    python cv/calibrate.py --video clips/play.mp4 --time 20 --out clips/right.json
 
     # 2. run the tracking
-    python cv/run_video.py --video clips/play.mp4 --calib clips/play_calib.json \
-        --teams NO:red BKN:black --ignore 440,920,1480,1000
+    python cv/run_video.py --video clips/play.mp4 --calib clips/left.json clips/right.json \
+        --teams NO:red BKN:black
 
 Outputs in out/video/<clip name>/:
     tracked.mp4      broadcast with player tags, court lines and a live 2D court
@@ -47,7 +48,8 @@ def parse_rect(s: str) -> tuple:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", required=True, type=Path)
-    ap.add_argument("--calib", required=True, type=Path, help="JSON from calibrate.py (calibrates the first processed frame)")
+    ap.add_argument("--calib", required=True, type=Path, nargs="+",
+                    help="one or more JSONs from calibrate.py, e.g. one per basket")
     ap.add_argument("--teams", nargs=2, default=["NO:red", "BKN:black"], help="NAME:color NAME:color (red, black, white, blue, green, yellow)")
     ap.add_argument("--ignore", nargs="*", default=[], help="x1,y1,x2,y2 screen areas to ignore (scoreboard, player controls)")
     ap.add_argument("--start", type=float, default=0.0, help="seconds")
@@ -59,13 +61,15 @@ def main() -> None:
     args = ap.parse_args()
 
     colors = parse_teams(args.teams)
-    calib = json.loads(args.calib.read_text())
-    H = np.array(calib["H_img_to_court"], float)
+    from calibrate import load
+    views = [load(c) for c in args.calib]
+    H, calib_ignore, calib_frame = views[0]
     out_dir = args.out / args.video.stem
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    ignore = tuple(tuple(r) for r in calib.get("ignore", [])) + tuple(parse_rect(r) for r in args.ignore)
-    pipe = Pipeline(H, model_path=args.model, imgsz=args.imgsz, colors=colors, ignore_rects=ignore)
+    ignore = tuple({tuple(r) for v in views for r in v[1]}) + tuple(parse_rect(r) for r in args.ignore)
+    pipe = Pipeline(H, model_path=args.model, imgsz=args.imgsz, colors=colors, ignore_rects=ignore,
+                    calib_frame=calib_frame, extra_views=tuple((v[0], v[2]) for v in views[1:]))
     rend = Renderer(colors, title=args.title or args.video.stem[:40])
 
     cap = cv2.VideoCapture(str(args.video))
@@ -103,19 +107,39 @@ def main() -> None:
     with open(out_dir / "tracks.csv", "w", newline="") as f:
         csv.writer(f).writerows([["frame", "t", "track", "team", "x_ft", "y_ft"]] + rows)
 
-    # Replay page with detected actions, using the same viewer as the SportVU plays.
-    try:
-        from export import to_possession
-        from playbook.actions import describe
-        from playbook.viewer import play_record, write_html
+    # Replay page: one replay per stretch of continuous tracking (a highlight video has
+    # several plays, at both ends; each stretch between cuts becomes its own possession).
+    from export import to_possession
+    from playbook.actions import describe
+    from playbook.viewer import play_record, write_html
 
-        pos = to_possession(results, times, colors, label=args.title or args.video.stem)
-        rec = play_record(0, pos, describe(pos), 1)
-        write_html(out_dir / "playbook.html", pos.offense, [rec], 1, season=f"Video: {args.title or args.video.stem[:60]}",
-                   title=f"{pos.offense} offense vs {pos.defense}, tracked from video")
-        print("wrote", out_dir / "playbook.html")
-    except ValueError as e:
-        print("no replay page:", e)
+    records, start, gap = [], None, 0
+    segments = []
+    for i, r in enumerate(results + [None]):
+        if r is not None and r.calibrated:
+            start = i if start is None else start
+            gap = 0
+            continue
+        gap += 1
+        if start is not None and (r is None or gap > 8):
+            segments.append((start, i - gap + 1))
+            start = None
+    for a, b in segments:
+        if times[b - 1] - times[a] < 3.0:
+            continue
+        try:
+            pos = to_possession(results[a:b], times[a:b], colors,
+                                label=f"{args.title or args.video.stem[:40]} · {times[a]:.0f}-{times[b - 1]:.0f}s")
+        except ValueError:
+            continue
+        records.append(play_record(len(records), pos, describe(pos), len(records) + 1))
+    if records:
+        write_html(out_dir / "playbook.html", colors.names[0], records, 1,
+                   season=f"Video: {args.title or args.video.stem[:60]}",
+                   title=f"{colors.names[0]} vs {colors.names[1]}, tracked from video ({len(records)} plays)")
+        print("wrote", out_dir / "playbook.html", f"({len(records)} plays)")
+    else:
+        print("no replay page: no stretch of 3+ seconds with the court locked")
     print("wrote", out_dir / "tracked.mp4")
 
 

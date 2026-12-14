@@ -1,6 +1,7 @@
 """Calibrate a broadcast frame: click court landmarks -> pixel-to-court homography.
 
-    python cv/calibrate.py --video clips/play.mp4 --time 0 --out clips/play_calib.json
+    python cv/calibrate.py --video clips/play.mp4 --time 0 --out clips/left.json
+    python cv/calibrate.py --video clips/play.mp4 --time 18 --out clips/right.json   # other basket
     python cv/calibrate.py --image screenshot.png --out calib.json
 
 In the window:
@@ -133,10 +134,32 @@ def interactive(frame) -> tuple[np.ndarray, list] | None:
     return H, ignore
 
 
-def save(path: Path, H, ignore=(), size=None) -> None:
-    path.write_text(json.dumps({"H_img_to_court": np.asarray(H).tolist(), "ignore": list(ignore),
-                                "frame_size": size}, indent=1))
+def save(path: Path, H, ignore=(), size=None, frame=None) -> None:
+    """Writes the calibration JSON and, next to it, the frame it was made on (so the
+    tracker can recognise this camera view again when it comes back)."""
+    rec = {"H_img_to_court": np.asarray(H).tolist(), "ignore": list(ignore), "frame_size": size}
+    if frame is not None:
+        img = path.with_suffix(".jpg")
+        cv2.imwrite(str(img), frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        rec["frame"] = img.name
+    path.write_text(json.dumps(rec, indent=1))
     print("saved", path)
+
+
+def load(path: Path, width: int | None = None):
+    """(H_img_to_court, ignore_rects, frame or None), rescaled to frames `width` px wide."""
+    c = json.loads(Path(path).read_text())
+    H = np.array(c["H_img_to_court"], float)
+    ignore = [tuple(r) for r in c.get("ignore", [])]
+    frame = cv2.imread(str(Path(path).parent / c["frame"])) if c.get("frame") else None
+    src_w = (c.get("frame_size") or [None])[0]
+    if width and src_w and src_w != width:
+        s = src_w / width
+        H = H @ np.diag([s, s, 1.0])
+        ignore = [tuple(int(v / s) for v in r) for r in ignore]
+        if frame is not None:
+            frame = cv2.resize(frame, (width, int(frame.shape[0] / s)))
+    return H, ignore, frame
 
 
 def main() -> None:
@@ -169,7 +192,7 @@ def main() -> None:
         if got is None:
             sys.exit("cancelled")
         H, ignore = got
-    save(args.out, H, ignore, size=list(frame.shape[1::-1]))
+    save(args.out, H, ignore, size=list(frame.shape[1::-1]), frame=frame)
     if args.preview:
         cv2.imwrite(str(args.preview), draw_court_overlay(frame, H, (255, 0, 255), 2, 0.9))
 
